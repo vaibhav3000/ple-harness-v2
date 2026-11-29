@@ -34,10 +34,13 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+import io
 import json
 import math
+import posixpath
 import re
 import time
+import zipfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -485,6 +488,7 @@ def named_files(instruction: str, files: Sequence[str], base_dir: str, exclude: 
 
 SURVEY_READ_HOLD = ("Before the plan: the instruction names these files and you have not opened them yet:\n{paths}\n"
                     "Read them (read_file, or bash for PDFs and workbooks), then reply with your plan.")
+SURVEY_TEMPLATES = ("\nAlso inspect the task's template and input files before you plan the deliverables:\n{paths}")
 
 
 def pending_paths(paths: Sequence[str], hashes: Sequence[str | None], baseline: dict[str, str]) -> list[str]:
@@ -514,6 +518,146 @@ DELIVERABLE_GUARD = ("Deliverable-first guard: after {calls} work requests these
 LEDGER_PAUSED = ("Ledger paused: write a working first version of {paths} first (ledger calls are capped until the "
                  "required files exist). Then send the remaining rows in one record_constraints call.")
 LEDGER_NO_CHANGE = "no change: the ledger already holds exactly these rows. Move on to the deliverables."
+
+# Valid-deliverable overwrite guard: write_file may not replace a deliverable that opens as its format with
+# content that does not (or with a stub). The formats mirror v1.CHECK_SCRIPT.
+GUARDED_EXT = (".xlsx", ".xlsm", ".docx", ".pptx", ".zip", ".pdf", ".py", ".json", ".dxf", ".ifc")
+STUB_EXT = (".xlsx", ".xlsm", ".docx", ".pptx", ".zip", ".pdf", ".dxf", ".ifc")
+STUB_BYTES = 64
+OOXML_PART = {".xlsx": "xl/workbook.xml", ".xlsm": "xl/workbook.xml", ".docx": "word/document.xml",
+              ".pptx": "ppt/presentation.xml"}
+OVERWRITE_REFUSED = ("refused: {path} already holds a valid file ({existing}) and this write would replace it with "
+                     "{problem}. The existing file was preserved. To change it, build the new version with a "
+                     "python3 script run through bash (openpyxl, ezdxf, reportlab, zipfile) and check that it opens.")
+
+
+def content_problem(path: str, data: bytes) -> str | None:
+    """Why `data` would not open as a file of `path`'s guarded format (or is a stub); None when it would."""
+    ext = posixpath.splitext(path)[1].lower()
+    if ext not in GUARDED_EXT:
+        return None
+    if ext in STUB_EXT and len(data.strip()) < STUB_BYTES:
+        return f"a {len(data)}-byte stub"
+    try:
+        if ext == ".zip" or ext in OOXML_PART:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                names = [i.filename for i in archive.infolist() if not i.is_dir()]
+            if ext in OOXML_PART and OOXML_PART[ext] not in names:
+                return f"a file that is not a valid Office file (no {OOXML_PART[ext]})"
+            if not names:
+                return "a zip with no files"
+        elif ext == ".pdf" and not data.startswith(b"%PDF"):
+            return "a file that does not start like a pdf"
+        elif ext == ".json":
+            json.loads(data.decode("utf-8"))
+        elif ext == ".py":
+            compile(data.decode("utf-8"), path, "exec")
+        elif ext in (".dxf", ".ifc"):
+            body = data.decode("utf-8", errors="replace")
+            needles = ("SECTION", "EOF") if ext == ".dxf" else ("ISO-10303-21", "FILE_SCHEMA")
+            missing = [n for n in needles if n not in body]
+            if missing:
+                return f"a {ext[1:].upper()} file without {', '.join(missing)}"
+    except (zipfile.BadZipFile, ValueError, SyntaxError) as exc:  # JSON and Unicode decode errors are ValueErrors
+        return f"content that does not open ({type(exc).__name__}: {exc})"[:240]
+    return None
+
+
+# Zips: a clean packer the model can call through bash, also used at wrap-up, and a corrupt-zip cleaner.
+ZIP_TOOL = f"{v1.TOOLS_DIR}/ple_zip.py"
+PACK_DIRS = ("output", "outputs", "deliverables")
+CHECK_MAIN = 'print("PLE_CHECK " + json.dumps([check(p) for p in json.loads(sys.argv[1])]))'
+if CHECK_MAIN not in v1.CHECK_SCRIPT:  # pragma: no cover - guards the shared format checks below
+    raise RuntimeError("harness_v1.CHECK_SCRIPT changed: update CHECK_MAIN")
+CHECKS_SRC = v1.CHECK_SCRIPT.replace(CHECK_MAIN, "").strip()
+PACK_SRC = CHECKS_SRC + "\n" + r'''
+import tempfile
+PACK_DIRS = ''' + repr(PACK_DIRS) + r'''
+
+def pack(target, files):
+    """Zip the format-valid files (given, or the target's output folder) into target, written atomically."""
+    target = os.path.abspath(target)
+    folder = os.path.dirname(target)
+    picked = {}
+    if files:
+        for p in files:
+            picked.setdefault(os.path.basename(p), os.path.abspath(p))
+    elif os.path.basename(folder) in PACK_DIRS:
+        for root, dirs, names in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(names):
+                p = os.path.join(root, name)
+                if not name.startswith(".") and not name.endswith((".zip", ".part")) and os.path.abspath(p) != target:
+                    picked[os.path.relpath(p, folder)] = p
+    else:
+        return {"zip": target, "error": "the zip is not in an output folder: pass the files to include after it"}
+    included, skipped = [], []
+    for arc, p in sorted(picked.items()):
+        r = check(p)
+        if r["ok"]:
+            included.append((arc, p))
+        else:
+            skipped.append({"file": arc, "detail": r["detail"]})
+    if not included:
+        return {"zip": target, "error": "no format-valid file to include", "skipped": skipped}
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, suffix=".part")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            for arc, p in included:
+                z.write(p, arc)
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return {"zip": target, "included": [a for a, _ in included], "skipped": skipped, "check": check(target)["detail"]}
+
+if len(sys.argv) < 2:
+    print("usage: python3 ple_zip.py ZIP [FILE ...]  (no FILE: the format-valid files in the zip's output folder)")
+    sys.exit(2)
+result = pack(sys.argv[1], sys.argv[2:])
+print("PLE_ZIP " + json.dumps(result))
+sys.exit(1 if result.get("error") else 0)
+'''
+CLEAN_ZIPS_SRC = CHECKS_SRC + "\n" + r'''
+
+removed = []
+for p in json.loads(sys.argv[1]):
+    r = check(p)
+    gone = not r["ok"] and os.path.isfile(p)
+    if gone:
+        os.remove(p)
+    removed.append(gone)
+print("PLE_CLEAN " + json.dumps(removed))
+'''
+ZIP_COMMAND_RE = re.compile(r"(?:^|[\s;&|(`])zip\s|zipfile|make_archive")
+ZIP_CLEARED = ("[harness] removed {paths} before your command: it was not a valid zip (a placeholder or a broken "
+               "earlier attempt). Build it with `python3 {tool} <zip path>`.")
+ZIP_HINT = ("\n[harness] The zip step failed. `python3 {tool} <zip path>` builds the zip from the format-valid files "
+            "in its output folder (or from the files listed after the zip path) and reports what it skipped.")
+MAX_ZIP_HINTS = 2
+
+# Templates and inputs: a one-time reminder when the model writes deliverables before opening any of them.
+TEMPLATE_DIRS = ("templates", "template", "inputs", "input")
+MAX_TEMPLATES = 8
+TEMPLATE_REMINDER = ("\n[harness] You are writing deliverables but have not opened any of the task's template or "
+                     "input files yet:\n{paths}\nInspect them first (read_file for text; python3 with openpyxl through "
+                     "bash for workbooks) and build each deliverable from its template's sheets and columns instead "
+                     "of inventing a layout.")
+
+
+def template_files(files: Sequence[str], base_dir: str, exclude: Sequence[str] = ()) -> list[str]:
+    """Workspace files under a templates/ or inputs/ folder at the project root, at most MAX_TEMPLATES."""
+    base = base_dir.rstrip("/") + "/"
+    found = []
+    for f in (x.replace("\\", "/") for x in files):
+        parts = f[len(base):].split("/") if f.startswith(base) else []
+        if len(parts) > 1 and parts[0].lower() in TEMPLATE_DIRS and f not in exclude and f not in found:
+            found.append(f)
+            if len(found) >= MAX_TEMPLATES:
+                break
+    return found
 
 
 def scaled_reserves(config: HarnessV2Config, total_sec: float | None) -> HarnessV2Config:
@@ -562,6 +706,12 @@ class HarnessV2(v1.HarnessV1):
         self.must_read: list[str] = []  # files the instruction names; the survey plan waits until they are read
         self.opened: set[str] = set()
         self.survey_holds = 0
+        self.templates: list[str] = []  # template and input files; a reminder if deliverables come before them
+        self.template_reminded = False
+        self.overwrites_refused = 0
+        self.zips_cleared = 0
+        self.zip_hints = 0
+        self.zips_packed: list[str] = []
         self.ledger_calls = 0
         self.ledger_paused = 0
         self.ledger_noops = 0
@@ -666,7 +816,7 @@ class HarnessV2(v1.HarnessV1):
 
     async def install_tools(self) -> None:
         await super().install_tools()
-        for path, source in ((GATES_TOOL, GATES_SRC), (SWEEP_TOOL, SWEEP_SRC)):
+        for path, source in ((GATES_TOOL, GATES_SRC), (SWEEP_TOOL, SWEEP_SRC), (ZIP_TOOL, PACK_SRC + "\n")):
             try:
                 await self.session.write_file(path, source.encode("utf-8"))
             except self.task_errors as exc:
@@ -696,6 +846,8 @@ class HarnessV2(v1.HarnessV1):
                          if f.get("path") in self.contract.required_paths and f.get("sha256")}
         self.must_read = named_files(self.instruction, [str(f.get("path", "")) for f in files],
                                      self.contract.base_dir, self.contract.required_paths)
+        self.templates = template_files([str(f.get("path", "")) for f in files], self.contract.base_dir,
+                                        self.contract.required_paths)
         self.manifest["mcp"] = await self.mcp_catalog()
         if self.manifest["mcp"]:
             try:
@@ -860,6 +1012,8 @@ class HarnessV2(v1.HarnessV1):
             return await self._ledger_tool(call, allowed)
         if call.name in MCP_TOOLS:
             return await self._mcp_tool(call, allowed)
+        if call.name == "write_file":
+            return await self._write(call, allowed)
         if call.name not in ("bash", "read_file"):
             return await super()._run_tool(call, allowed)
         try:
@@ -875,13 +1029,88 @@ class HarnessV2(v1.HarnessV1):
         self.tool_errors_in_row = 0
         return out
 
+    def _is_deliverable(self, path: str) -> bool:
+        """A required path, or a file in the folder of one (the output folder a required zip collects)."""
+        required = self.contract.required_paths
+        return path in required or posixpath.dirname(path) in {posixpath.dirname(p) for p in required}
+
+    async def _write(self, call: ToolCall, allowed: tuple[str, ...]) -> str:
+        """v1's write_file behind the valid-deliverable overwrite guard, plus the template reminder."""
+        try:
+            args = parse_call(call, allowed)
+        except ToolCallError as exc:
+            self.rejected_calls += 1
+            return f"error: {exc}"
+        path = v1.resolve_path(args["path"], self.workdir)
+        deliverable = self._is_deliverable(path)
+        problem = None if args.get("append") or not deliverable else \
+            content_problem(path, args["content"].encode("utf-8"))
+        if problem:
+            try:
+                existing = (await self.check_files([path]) or [{}])[0]
+            except self.task_errors as exc:  # cannot tell: let the write through rather than block on a guess
+                self.notes.append(f"overwrite guard skipped: {exc}")
+                existing = {}
+            if existing.get("ok"):
+                self.overwrites_refused += 1
+                return OVERWRITE_REFUSED.format(path=args["path"], existing=existing.get("detail", "opens"),
+                                                problem=problem)
+        out = await super()._run_tool(call, allowed)
+        if deliverable and not out.startswith("error:"):
+            out += self._template_reminder()
+        return out
+
+    def _template_reminder(self) -> str:
+        """Once: the template and input files, when a deliverable is written before any of them was opened."""
+        if self.template_reminded or not self.templates or any(t in self.opened for t in self.templates):
+            return ""
+        self.template_reminded = True
+        return TEMPLATE_REMINDER.format(paths="\n".join(f"- {p}" for p in self.templates))
+
+    async def _clear_corrupt_zips(self, command: str) -> str:
+        """Before a zip command that names a required .zip, delete that file if it exists but is not a valid zip."""
+        if not ZIP_COMMAND_RE.search(command):
+            return ""
+        targets = [p for p in self.contract.required_paths
+                   if p.lower().endswith(".zip") and posixpath.basename(p) in command]
+        if not targets:
+            return ""
+        try:
+            result = await self._exec(v1.build_python_command(CLEAN_ZIPS_SRC, [json.dumps(targets)]), 60)
+            line = next((ln for ln in result.get("output", "").splitlines() if ln.startswith("PLE_CLEAN ")), None)
+            removed = json.loads(line[len("PLE_CLEAN "):]) if line else []
+        except (*self.task_errors, ValueError) as exc:
+            self.notes.append(f"zip cleanup skipped: {exc}")
+            return ""
+        gone = [p for p, flag in zip(targets, removed) if flag]
+        if not gone:
+            return ""
+        self.zips_cleared += len(gone)
+        return ZIP_CLEARED.format(paths=", ".join(gone), tool=ZIP_TOOL) + "\n"
+
     async def _bash(self, args: dict[str, Any]) -> str:
-        result = await self.session.exec(args["command"],
-                                         self.deadline.exec_timeout(args.get("timeout_sec"), self.exec_cap))
-        self._mark_opened(command=args["command"])
+        command = args["command"]
+        cleared = await self._clear_corrupt_zips(command)
+        result = await self.session.exec(command, self.deadline.exec_timeout(args.get("timeout_sec"), self.exec_cap))
+        self._mark_opened(command=command)
         flags = (" [evaluator truncated output]" if result.get("truncated") else "") + \
                 (" [timed out]" if result.get("timed_out") else "")
-        return await self._compressed(f"exit_code={result.get('exit_code')}{flags}\n{result.get('output', '')}")
+        out = await self._compressed(f"{cleared}exit_code={result.get('exit_code')}{flags}\n"
+                                     f"{result.get('output', '')}")
+        if result.get("exit_code") not in (0, None) and ZIP_COMMAND_RE.search(command) \
+                and ZIP_TOOL not in command and self.zip_hints < MAX_ZIP_HINTS:
+            self.zip_hints += 1
+            out += ZIP_HINT.format(tool=ZIP_TOOL)
+        if self._names_output_folder(command):
+            out += self._template_reminder()
+        return out
+
+    def _names_output_folder(self, command: str) -> bool:
+        """The command mentions a dedicated deliverable folder (not the project root), as a full or relative path."""
+        roots = {self.contract.base_dir.rstrip("/"), self.workdir.rstrip("/")}
+        folders = {posixpath.dirname(p) for p in self.contract.required_paths} - roots
+        return any(f"{f}/" in command or re.search(rf"(?<![\w/.-]){re.escape(posixpath.basename(f))}/", command)
+                   for f in folders)
 
     async def _compressed(self, text: str) -> str:
         """Collapsed text, or a trimmed view plus a pointer to the full text saved in the container."""
@@ -899,7 +1128,7 @@ class HarnessV2(v1.HarnessV1):
     def _mark_opened(self, path: str | None = None, command: str | None = None) -> None:
         """Note which instruction-named files a successful read or command has opened (for the survey hold)."""
         base = self.contract.base_dir.rstrip("/")
-        for target in self.must_read:
+        for target in [*self.must_read, *self.templates]:
             if target in self.opened:
                 continue
             if path is not None:
@@ -909,7 +1138,9 @@ class HarnessV2(v1.HarnessV1):
                     self.opened.add(target)
             elif command is not None:
                 rel = target[len(base) + 1:] if target.startswith(base + "/") else target
-                names = {target, rel, target.rsplit("/", 1)[-1]}
+                names = {target, rel}
+                if target in self.must_read:  # not for templates: their bare name is also the deliverable's name
+                    names.add(target.rsplit("/", 1)[-1])
                 if any(re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", command) for n in names):
                     self.opened.add(target)
 
@@ -918,7 +1149,11 @@ class HarnessV2(v1.HarnessV1):
         if not unread or self.survey_holds >= self.config.survey_read_holds:
             return None
         self.survey_holds += 1
-        return SURVEY_READ_HOLD.format(paths="\n".join(f"- {p}" for p in unread))
+        hold = SURVEY_READ_HOLD.format(paths="\n".join(f"- {p}" for p in unread))
+        templates = [p for p in self.templates if p not in self.opened]
+        if templates:
+            hold += SURVEY_TEMPLATES.format(paths="\n".join(f"- {p}" for p in templates))
+        return hold
 
     async def _read(self, args: dict[str, Any]) -> str:
         data = await self.session.read_file(args["path"])
@@ -1030,6 +1265,8 @@ class HarnessV2(v1.HarnessV1):
         self.guard_fired += 1
         how = " (build binary formats such as .zip, .xlsx or .ifc with a python3 script run through bash)" \
             if any(p.lower().endswith(BINARY_HINT) for p in pending) else ""
+        if any(p.lower().endswith(".zip") for p in pending):
+            how += f"; for a .zip run `python3 {ZIP_TOOL} <zip path>`, which packs the format-valid files of its folder"
         messages.append({"role": "user", "content": DELIVERABLE_GUARD.format(
             calls=self.work_calls, how=how,
             paths="\n".join(f"- {p} ({self.pending_reasons.get(p, 'pending')})" for p in pending))})
@@ -1192,8 +1429,44 @@ class HarnessV2(v1.HarnessV1):
         if not self.finalized:
             self.notes.append(f"efficiency: {self.work_calls} work requests, guard fired {self.guard_fired}, ledger "
                               f"calls {self.ledger_calls} (paused {self.ledger_paused}, no-op {self.ledger_noops}), "
-                              f"text tool calls {self.text_calls}")
-        await super().finalize()
+                              f"text tool calls {self.text_calls}, overwrites refused {self.overwrites_refused}, "
+                              f"corrupt zips cleared {self.zips_cleared}")
+            if self.contract.required_paths and self.deadline.remaining() >= 20:
+                try:
+                    await self.pack_zips()
+                except self.cancelled:
+                    self.notes.append("cancelled while packing zips")
+                except (*self.task_errors, ValueError) as exc:
+                    self.notes.append(f"zip packing failed: {exc}")
+        await super().finalize()  # v1 salvage still covers what packing could not fix
+
+    async def pack_zips(self) -> list[str]:
+        """Rebuild each required .zip that does not open as a valid zip from the format-valid files of its output
+        folder (or, outside one, the files the model wrote). A valid zip the model built is left alone."""
+        zips = [p for p in self.contract.required_paths if p.lower().endswith(".zip")]
+        if not zips:
+            return []
+        roots = {self.contract.base_dir, self.workdir}
+        for result in await self.check_files(zips):
+            if result.get("ok"):
+                continue
+            path = str(result["path"])
+            folder = posixpath.dirname(path)
+            walk = posixpath.basename(folder) in PACK_DIRS and folder not in roots
+            files = [] if walk else [p for p in self.written if p != path and not p.lower().endswith(".zip")]
+            if not walk and not files:
+                continue
+            out = await self._exec(v1.build_python_command(PACK_SRC, [path, *files]), 60)
+            line = next((ln for ln in out.get("output", "").splitlines() if ln.startswith("PLE_ZIP ")), "")
+            packed = json.loads(line[len("PLE_ZIP "):]) if line else {}
+            if packed.get("included"):
+                self.zips_packed.append(path)
+                skipped = ", ".join(s["file"] for s in packed.get("skipped", []))
+                self.notes.append(f"packed {path} from {len(packed['included'])} valid files"
+                                  + (f" (skipped invalid: {skipped})" if skipped else ""))
+            else:
+                self.notes.append(f"zip not packed: {packed.get('error') or out.get('output', '')[-200:]}")
+        return self.zips_packed
 
     async def _phases(self) -> None:
         await self.install_tools()
