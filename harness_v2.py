@@ -471,8 +471,9 @@ for p in json.loads(sys.argv[1]):
 print("PLE_HASHES " + json.dumps(out))
 '''
 BINARY_HINT = (".zip", ".xlsx", ".xlsm", ".docx", ".pptx", ".pdf", ".ifc", ".dxf", ".png")
-DELIVERABLE_GUARD = ("Deliverable-first guard: after {calls} work requests these required files are still missing or "
-                     "unchanged from the starting copy:\n{paths}\nStop analysis. Your next tool calls must write a "
+DELIVERABLE_GUARD = ("Deliverable-first guard: after {calls} work requests these required files are still missing, "
+                     "invalid or unchanged from the starting copy:\n{paths}\nStop analysis. A placeholder does not "
+                     "count: the file must be a real one of its format, built from the task's documents. Your next tool calls must write a "
                      "working first version to exactly these paths{how}, then verify it (open it, or run it). Refine "
                      "only after that. Ledger tools are paused until these files exist.")
 LEDGER_PAUSED = ("Ledger paused: write a working first version of {paths} first (ledger calls are capped until the "
@@ -521,7 +522,8 @@ class HarnessV2(v1.HarnessV1):
         self.baseline: dict[str, str] = {}  # required path -> sha256[:16] of the task's starting copy
         self.work_calls = 0
         self.guard_fired = 0
-        self.deliverables_done = False  # every required file has been written (checked, then latched)
+        self.deliverables_done = False  # every required file opens and differs from its start (checked, then latched)
+        self.pending_reasons: dict[str, str] = {}
         self.ledger_calls = 0
         self.ledger_paused = 0
         self.ledger_noops = 0
@@ -828,10 +830,8 @@ class HarnessV2(v1.HarnessV1):
         try:
             out = await (self._bash(args) if call.name == "bash" else self._read(args))
         except self.task_errors as exc:
-            self.tool_errors_in_row += 1
-            if self.tool_errors_in_row >= self.config.max_consecutive_tool_errors:
-                raise v1.ContainerTrouble(f"{self.tool_errors_in_row} tool calls failed in a row; last: {exc}") from exc
-            return f"error: {exc}"
+            self._tool_error(call.name, exc)
+            return f"error: {exc}{v1.path_hint(str(exc))}"
         self.tool_errors_in_row = 0
         return out
 
@@ -919,22 +919,33 @@ class HarnessV2(v1.HarnessV1):
         return pc.coverage_audit(self.obligations, self.ledger, self.config.coverage_top_k)
 
     async def pending_deliverables(self) -> list[str] | None:
-        """Required files still missing, empty or identical to the starting copy; None when the check cannot
-        run (callers then neither pause nor nag). Latches deliverables_done once none is pending."""
+        """Required files still missing, empty, not opening as their format (a .zip that is not a zip), or
+        identical to the starting copy; None when the check cannot run (callers then neither pause nor nag).
+        Latches deliverables_done once none is pending. Reasons are kept in self.pending_reasons."""
         paths = list(self.contract.required_paths)
         if not paths:
             return []
         try:
+            checks = {str(r["path"]): r for r in await self.check_files(paths)}
             result = await self._exec(v1.build_python_command(HASH_SCRIPT, [json.dumps(paths)]), 60)
             line = next((ln for ln in result.get("output", "").splitlines() if ln.startswith("PLE_HASHES ")), None)
             hashes = json.loads(line[len("PLE_HASHES "):]) if line else None
-        except (*self.task_errors, ValueError) as exc:
+        except (*self.task_errors, ValueError, KeyError) as exc:
             self.notes.append(f"deliverable check failed: {exc}")
             return None
         if not isinstance(hashes, list) or len(hashes) != len(paths):
             self.notes.append("deliverable check printed no hashes")
             return None
-        pending = pending_paths(paths, hashes, self.baseline)
+        unchanged = set(pending_paths(paths, hashes, self.baseline))
+        reasons: dict[str, str] = {}
+        for path in paths:
+            check = checks.get(path)
+            if check is not None and not check.get("ok"):
+                reasons[path] = str(check.get("detail") or "does not open")
+            elif path in unchanged:
+                reasons[path] = "missing or empty" if check is None else "unchanged from the starting copy"
+        self.pending_reasons = reasons
+        pending = [p for p in paths if p in reasons]
         if not pending:
             self.deliverables_done = True
         return pending
@@ -954,7 +965,8 @@ class HarnessV2(v1.HarnessV1):
         how = " (build binary formats such as .zip, .xlsx or .ifc with a python3 script run through bash)" \
             if any(p.lower().endswith(BINARY_HINT) for p in pending) else ""
         messages.append({"role": "user", "content": DELIVERABLE_GUARD.format(
-            calls=self.work_calls, paths="\n".join(f"- {p}" for p in pending), how=how)})
+            calls=self.work_calls, how=how,
+            paths="\n".join(f"- {p} ({self.pending_reasons.get(p, 'pending')})" for p in pending))})
 
     async def _checkpoint(self, messages: list[dict[str, Any]]) -> None:
         await self._deliverable_guard(messages)

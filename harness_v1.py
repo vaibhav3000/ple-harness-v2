@@ -739,6 +739,16 @@ TEXT_CALL_RAN = ("Your message wrote a {name} call as text instead of calling th
 TOOL_FORMAT_NUDGE = ("Your message put a tool call in the text, which runs nothing (it was not a valid call: {why}). "
                      "Call the tool through the tool interface, with arguments as a JSON object.")
 MAX_FORMAT_NUDGES = 4  # schema nudges per conversation; they do not count toward v0.MAX_NUDGES
+FILE_ERROR_FACTOR = 4  # read/write failures in a row allowed per exec failure before ContainerTrouble
+FILE_AS_FOLDER_RE = re.compile(r"Not a directory|cannot create directory", re.I)
+
+
+def path_hint(message: str) -> str:
+    """Extra guidance for the one path error small models repeat: writing into a file as if it were a folder."""
+    if FILE_AS_FOLDER_RE.search(message):
+        return (" (part of this path is a file, not a folder. An archive such as .zip is a single file: write its "
+                "members elsewhere, then pack them with python3 zipfile through bash)")
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -942,12 +952,21 @@ class HarnessV1(v0.Harness):
                 self._note_write(resolve_path(args["path"], self.workdir))
                 out = f"wrote {args['path']}"
         except self.task_errors as exc:
-            self.tool_errors_in_row += 1
-            if self.tool_errors_in_row >= self.config.max_consecutive_tool_errors:
-                raise ContainerTrouble(f"{self.tool_errors_in_row} tool calls failed in a row; last: {exc}") from exc
-            return f"error: {exc}"
+            self._tool_error(call.name, exc)
+            return f"error: {exc}{path_hint(str(exc))}"
         self.tool_errors_in_row = 0
         return out
+
+    def _tool_error(self, name: str, exc: BaseException) -> None:
+        """Count a failed tool call; raise ContainerTrouble when failures in a row look like a broken container.
+
+        A failed exec means the container could not run a command. A failed read or write is usually the
+        model's path (a file used as a folder, a missing file), so those get FILE_ERROR_FACTOR times the room.
+        """
+        self.tool_errors_in_row += 1
+        limit = self.config.max_consecutive_tool_errors * (1 if name == "bash" else FILE_ERROR_FACTOR)
+        if self.tool_errors_in_row >= limit:
+            raise ContainerTrouble(f"{self.tool_errors_in_row} tool calls failed in a row; last: {exc}") from exc
 
     # -- the finish gate ------------------------------------------------------
 
