@@ -1,0 +1,14 @@
+name: ple-harness-v2-colab
+model_api: openai-compatible/ple-model
+model_base_url: https://llm.example.org/v1
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  PLE_HARNESS: "v2"
+  HARNESS_STREAM: "1"
+  HARNESS_REASONING_EFFORT: "none"
+  MAX_OUTPUT_TOKENS: "8192"
+  HARNESS_MAX_CONTEXT_CHARS: "72000"
+  HARNESS_MAX_CALLS: "80"
