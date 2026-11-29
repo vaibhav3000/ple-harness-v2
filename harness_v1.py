@@ -957,6 +957,10 @@ class HarnessV1(v0.Harness):
         self.tool_errors_in_row = 0
         return out
 
+    def _survey_hold(self) -> str | None:
+        """A reason to refuse the survey's plan and keep surveying; None accepts it (v1 never holds)."""
+        return None
+
     def _tool_error(self, name: str, exc: BaseException) -> None:
         """Count a failed tool call; raise ContainerTrouble when failures in a row look like a broken container.
 
@@ -1093,6 +1097,10 @@ class HarnessV1(v0.Harness):
                     continue
             if not reply.tool_calls:
                 if phase != "work" and reply.text.strip():
+                    hold = self._survey_hold() if phase == "survey" else None
+                    if hold:
+                        messages.append({"role": "user", "content": hold})
+                        continue
                     return reply.text
                 nudges += 1
                 if nudges > v0.MAX_NUDGES:

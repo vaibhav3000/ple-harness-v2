@@ -8,7 +8,7 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   PLE_HARNESS: "v2"
   HARNESS_STREAM: "1"
-  HARNESS_REASONING_EFFORT: "none"
+  HARNESS_REASONING_EFFORT: "auto"
   MAX_OUTPUT_TOKENS: "8192"
   HARNESS_MAX_CONTEXT_CHARS: "73000"
   HARNESS_MAX_CALLS: "80"

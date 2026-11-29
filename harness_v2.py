@@ -415,6 +415,7 @@ class HarnessV2Config(v1.HarnessV1Config):
     guard_share: float = 0.35
     guard_max_fires: int = 2
     ledger_calls_pending: int = 4  # ledger calls allowed while a required file is still pending
+    survey_read_holds: int = 2  # survey plans refused while a file the instruction names is unread
 
 
 def guard_threshold(config: HarnessV2Config) -> int:
@@ -450,6 +451,40 @@ def anchor_contract(contract: v1.Contract, files: Sequence[str]) -> v1.Contract:
     if not moved:
         return contract
     return dataclasses.replace(contract, required_paths=tuple(sorted(moved.get(p, p) for p in contract.required_paths)))
+
+
+NAMED_FILE_RE = re.compile(
+    r"(?<![\w/.:-])((?:[\w.-]+/)*[\w-][\w.-]*\.(?:md|txt|pdf|json|csv|tsv|xlsx|xlsm|xls|docx|doc|yaml|yml|toml|ifc|"
+    r"dxf|py|png|jpe?g|eml|html?|xml))(?![\w/-])", re.I)
+MAX_MUST_READ = 6
+
+
+def named_files(instruction: str, files: Sequence[str], base_dir: str, exclude: Sequence[str] = ()) -> list[str]:
+    """Workspace files the instruction names (for example "read `task.md` there first"), at most MAX_MUST_READ.
+
+    A name counts only when it resolves to one manifest file: the path under base_dir, else the one file whose
+    path ends with it. Deliverables (`exclude`) and anything under an output/ folder are not inputs to read.
+    """
+    norm = [f.replace("\\", "/") for f in files]
+    base = base_dir.rstrip("/")
+    found: list[str] = []
+    for name in NAMED_FILE_RE.findall(instruction):
+        name = name.lstrip("./")
+        direct = name if name.startswith("/") else f"{base}/{name}"
+        hits = [direct] if direct in norm else [f for f in norm if f.endswith("/" + name)]
+        if len(hits) != 1:
+            continue
+        path = hits[0]
+        if path in exclude or "/output/" in path or path in found:
+            continue
+        found.append(path)
+        if len(found) >= MAX_MUST_READ:
+            break
+    return found
+
+
+SURVEY_READ_HOLD = ("Before the plan: the instruction names these files and you have not opened them yet:\n{paths}\n"
+                    "Read them (read_file, or bash for PDFs and workbooks), then reply with your plan.")
 
 
 def pending_paths(paths: Sequence[str], hashes: Sequence[str | None], baseline: dict[str, str]) -> list[str]:
@@ -524,6 +559,9 @@ class HarnessV2(v1.HarnessV1):
         self.guard_fired = 0
         self.deliverables_done = False  # every required file opens and differs from its start (checked, then latched)
         self.pending_reasons: dict[str, str] = {}
+        self.must_read: list[str] = []  # files the instruction names; the survey plan waits until they are read
+        self.opened: set[str] = set()
+        self.survey_holds = 0
         self.ledger_calls = 0
         self.ledger_paused = 0
         self.ledger_noops = 0
@@ -656,6 +694,8 @@ class HarnessV2(v1.HarnessV1):
             self.contract = anchored
         self.baseline = {str(f["path"]): str(f["sha256"]) for f in files
                          if f.get("path") in self.contract.required_paths and f.get("sha256")}
+        self.must_read = named_files(self.instruction, [str(f.get("path", "")) for f in files],
+                                     self.contract.base_dir, self.contract.required_paths)
         self.manifest["mcp"] = await self.mcp_catalog()
         if self.manifest["mcp"]:
             try:
@@ -838,6 +878,7 @@ class HarnessV2(v1.HarnessV1):
     async def _bash(self, args: dict[str, Any]) -> str:
         result = await self.session.exec(args["command"],
                                          self.deadline.exec_timeout(args.get("timeout_sec"), self.exec_cap))
+        self._mark_opened(command=args["command"])
         flags = (" [evaluator truncated output]" if result.get("truncated") else "") + \
                 (" [timed out]" if result.get("timed_out") else "")
         return await self._compressed(f"exit_code={result.get('exit_code')}{flags}\n{result.get('output', '')}")
@@ -855,8 +896,33 @@ class HarnessV2(v1.HarnessV1):
             pointer = None
         return compress(text, self.config.trim_limit, pointer)
 
+    def _mark_opened(self, path: str | None = None, command: str | None = None) -> None:
+        """Note which instruction-named files a successful read or command has opened (for the survey hold)."""
+        base = self.contract.base_dir.rstrip("/")
+        for target in self.must_read:
+            if target in self.opened:
+                continue
+            if path is not None:
+                # Equal, or a suffix when the manifest root carries a prefix (a mount or symlinked root).
+                if any(target == r or target.endswith(r) for r in (v1.resolve_path(path, self.workdir),
+                                                                   v1.resolve_path(path, base))):
+                    self.opened.add(target)
+            elif command is not None:
+                rel = target[len(base) + 1:] if target.startswith(base + "/") else target
+                names = {target, rel, target.rsplit("/", 1)[-1]}
+                if any(re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", command) for n in names):
+                    self.opened.add(target)
+
+    def _survey_hold(self) -> str | None:
+        unread = [p for p in self.must_read if p not in self.opened]
+        if not unread or self.survey_holds >= self.config.survey_read_holds:
+            return None
+        self.survey_holds += 1
+        return SURVEY_READ_HOLD.format(paths="\n".join(f"- {p}" for p in unread))
+
     async def _read(self, args: dict[str, Any]) -> str:
         data = await self.session.read_file(args["path"])
+        self._mark_opened(path=args["path"])
         offset = args.get("offset", 0)
         limit = min(args.get("max_chars", self.config.result_chars), self.config.result_chars)
         key = (hashlib.sha256(data).hexdigest(), offset, limit)
