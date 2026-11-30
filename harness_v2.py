@@ -563,6 +563,174 @@ def content_problem(path: str, data: bytes) -> str | None:
     return None
 
 
+# Office documents for read_file: workbooks, Word files, PDFs and drawings come back as readable text (sheets
+# with their header and first rows, paragraphs and tables, extracted text, layers and entities), not as a
+# pointer to extract them with bash, which weaker models do not follow up.
+RENDERED_EXT = (".xlsx", ".xlsm", ".docx", ".pdf", ".dxf")
+RENDER_ROWS = 25  # rows shown per sheet
+RENDER_CELL_CHARS = 60
+RENDER_TEXTS = 40  # DXF text entities listed
+RENDER_SHAPES = 30  # DXF geometry entities listed with coordinates
+
+
+def _cell_text(value: str) -> str:
+    value = " ".join(value.split())
+    return value if len(value) <= RENDER_CELL_CHARS else value[:RENDER_CELL_CHARS - 3] + "..."
+
+
+def render_xlsx(data: bytes) -> str:
+    sheets = pg.read_xlsx(data)
+    out = [f"workbook with {len(sheets)} sheet(s): {', '.join(repr(s) for s in sheets)}"]
+    for sheet, cells in sheets.items():
+        grid: dict[int, dict[int, str]] = {}
+        for c in cells:
+            text = (c.value or "").strip()
+            if c.formula:
+                text = f"={c.formula}" + (f" -> {text}" if text else " (not calculated)")
+            if text:
+                col, row = pg._col_row(c.ref)
+                grid.setdefault(row, {})[col] = _cell_text(text)
+        rows = sorted(grid)
+        width = max((max(r) for r in grid.values()), default=0)
+        out.append(f"\n## sheet {sheet!r}: " + (f"{len(rows)} non-empty rows, {width} columns, first row is "
+                                                f"row {rows[0]}" if rows else "empty"))
+        for r in rows[:RENDER_ROWS]:
+            out.append(f"row {r}: " + " | ".join(grid[r].get(c, "") for c in range(1, width + 1)))
+        if len(rows) > RENDER_ROWS:
+            out.append(f"[{len(rows) - RENDER_ROWS} more rows: read them with python3 and openpyxl]")
+    return "\n".join(out)
+
+
+def render_docx(data: bytes) -> str:
+    """Paragraphs and tables in document order (tables as | separated rows)."""
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        body = z.read("word/document.xml").decode("utf-8", "replace")
+    out = []
+    for block in re.finditer(r"<w:tbl\b.*?</w:tbl>|<w:p\b.*?</w:p>", body, re.S):
+        xml = block.group(0)
+        if xml.startswith("<w:tbl"):
+            for row in re.findall(r"<w:tr\b.*?</w:tr>", xml, re.S):
+                cells = [" ".join(pg._xml_text(p) for p in re.findall(r"<w:p\b.*?</w:p>", cell, re.S)).strip()
+                         for cell in re.findall(r"<w:tc\b.*?</w:tc>", row, re.S)]
+                out.append("| " + " | ".join(_cell_text(c) for c in cells) + " |")
+        else:
+            text = pg._xml_text(xml).strip()
+            if text:
+                out.append(text)
+    return f"Word document, {len(out)} paragraph(s) and table row(s):\n" + "\n".join(out)
+
+
+def render_pdf(data: bytes) -> str:
+    text = pg.read_pdf_text(data)
+    if not text.strip():
+        return ("PDF with no extractable text (scanned, image-only or an unsupported encoding): try "
+                "pdftotext -layout FILE - through bash")
+    return "PDF text (extracted, layout not kept):\n" + text
+
+
+def dxf_summary(data: bytes) -> dict[str, Any]:
+    """Layers (declared and used), entity counts by type and layer, text strings, the first shapes with their
+    coordinates, units and extents."""
+    lines = data.decode("utf-8", "replace").splitlines()
+    pairs = [(c.strip(), v.strip()) for c, v in zip(lines[0::2], lines[1::2])]
+    section, table, entity = "", "", ""
+    declared: list[str] = []
+    types: dict[str, int] = {}
+    by_layer: dict[str, int] = {}
+    texts: list[str] = []
+    shapes: list[dict[str, Any]] = []
+    header: dict[str, list[str]] = {}
+    var = ""
+    x = ""
+    expect_section = False
+    for code, value in pairs:
+        if code == "0" and value == "SECTION":
+            expect_section = True
+            continue
+        if expect_section and code == "2":
+            section, expect_section = value, False
+            continue
+        if code == "0" and value == "ENDSEC":
+            section = entity = ""
+            continue
+        if section == "HEADER":
+            if code == "9":
+                var = value
+            elif var in ("$INSUNITS", "$EXTMIN", "$EXTMAX") and code in ("10", "20", "70"):
+                header.setdefault(var, []).append(value)
+        elif section == "TABLES":
+            if code == "0":
+                table = value
+            elif table == "LAYER" and code == "2" and value not in declared:
+                declared.append(value)
+        elif section == "ENTITIES":
+            if code == "0":
+                entity = value
+                types[value] = types.get(value, 0) + 1
+                if value not in ("TEXT", "MTEXT", "ATTRIB", "SEQEND", "VERTEX") and len(shapes) < RENDER_SHAPES:
+                    shapes.append({"type": value, "layer": "", "points": []})
+            elif code == "8" and entity:
+                by_layer[value] = by_layer.get(value, 0) + 1
+                if shapes and shapes[-1]["type"] == entity and not shapes[-1]["layer"]:
+                    shapes[-1]["layer"] = value
+            elif code in ("1", "3") and entity in ("TEXT", "MTEXT", "ATTRIB") and len(texts) < RENDER_TEXTS:
+                texts.append(re.sub(r"\\[A-Za-z][^;]*;|[{}]", "", value))
+            elif code in ("10", "11"):
+                x = value
+            elif code in ("20", "21") and x and shapes and shapes[-1]["type"] == entity:
+                shapes[-1]["points"].append((x, value))
+                x = ""
+    return {"declared_layers": declared, "entity_types": types, "entities_by_layer": by_layer, "texts": texts,
+            "shapes": shapes, "header": header}
+
+
+def _num(value: str) -> str:
+    try:
+        return f"{float(value):g}"
+    except ValueError:
+        return value
+
+
+INSUNITS = {"0": "unitless", "1": "inches", "2": "feet", "4": "millimeters", "5": "centimeters", "6": "meters"}
+
+
+def render_dxf(data: bytes) -> str:
+    s = dxf_summary(data)
+    total = sum(s["entity_types"].values())
+    units = INSUNITS.get((s["header"].get("$INSUNITS") or [""])[0], "not set")
+    corners = [s["header"][k][:2] for k in ("$EXTMIN", "$EXTMAX") if len(s["header"].get(k, [])) >= 2]
+    unset = any(abs(float(v)) >= 1e19 for c in corners for v in c if re.fullmatch(r"[-+0-9.eE]+", v))
+    extents = "" if unset or len(corners) < 2 else " to ".join(f"({_num(c[0])}, {_num(c[1])})" for c in corners)
+    out = [f"DXF drawing: {total} entities, units {units}" + (f", extents {extents}" if extents else "")]
+    out.append("layers declared: " + (", ".join(s["declared_layers"]) or "none"))
+    if s["entity_types"]:
+        out.append("entities by type: " + ", ".join(f"{k} {v}" for k, v in sorted(s["entity_types"].items())))
+        out.append("entities by layer: " + ", ".join(f"{k} {v}" for k, v in sorted(s["entities_by_layer"].items())))
+    if s["texts"]:
+        out.append("text entities: " + " | ".join(_cell_text(t) for t in s["texts"]))
+    for shape in s["shapes"]:
+        pts = " ".join(f"({_num(px)}, {_num(py)})" for px, py in shape["points"][:8])
+        more = f" +{len(shape['points']) - 8} points" if len(shape["points"]) > 8 else ""
+        out.append(f"{shape['type']} on {shape['layer'] or '?'}: {pts}{more}")
+    out.append("(summary; the raw group codes are plain text: head -n 200 FILE through bash, or ezdxf in python3)")
+    return "\n".join(out)
+
+
+RENDERERS: dict[str, Callable[[bytes], str]] = {".xlsx": render_xlsx, ".xlsm": render_xlsx, ".docx": render_docx,
+                                                ".pdf": render_pdf, ".dxf": render_dxf}
+
+
+def render_document(path: str, data: bytes) -> str | None:
+    """Readable text for a workbook, Word file, PDF or DXF; None for other files or ones that do not parse."""
+    renderer = RENDERERS.get(posixpath.splitext(path)[1].lower())
+    if renderer is None:
+        return None
+    try:
+        return f"{path} ({len(data)} bytes), rendered as text:\n{renderer(data)}"
+    except (zipfile.BadZipFile, KeyError, ValueError, UnicodeDecodeError):
+        return None
+
+
 # Zips: a clean packer the model can call through bash, also used at wrap-up, and a corrupt-zip cleaner.
 ZIP_TOOL = f"{v1.TOOLS_DIR}/ple_zip.py"
 PACK_DIRS = ("output", "outputs", "deliverables")
@@ -573,9 +741,39 @@ CHECKS_SRC = v1.CHECK_SCRIPT.replace(CHECK_MAIN, "").strip()
 PACK_SRC = CHECKS_SRC + "\n" + r'''
 import tempfile
 PACK_DIRS = ''' + repr(PACK_DIRS) + r'''
+TOOLS_DIR = ''' + repr(v1.TOOLS_DIR) + r'''
 
-def pack(target, files):
-    """Zip the format-valid files (given, or the target's output folder) into target, written atomically."""
+def _gates():
+    """ple_gates from this script's folder or the tools folder; None when it is not installed."""
+    here = os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv[0] not in ("-", "-c", "") else None
+    for folder in (here, TOOLS_DIR):
+        if folder and os.path.isfile(os.path.join(folder, "ple_gates.py")):
+            sys.path.insert(0, folder)
+            try:
+                import ple_gates
+            except Exception as exc:  # noqa: BLE001 - a broken checker must not stop packing
+                print("ple_gates not loaded: %s" % exc, file=sys.stderr)
+                return None
+            return ple_gates
+    return None
+
+def content_tickets(included, folder):
+    """FAIL tickets of the content gate for the files to pack (empty sheets, stubs); None when unavailable."""
+    g = _gates()
+    if g is None:
+        return None
+    arts = []
+    for arc, p in included:
+        if p.lower().endswith(g.DOC_EXT):
+            with open(p, "rb") as fh:
+                arts.append(g.Artifact(arc, fh.read()))
+    report = g.Report()
+    g.check_content(arts, report, g.load_artifacts(g.find_templates([folder])))
+    return [f.ticket() for f in report.findings if f.severity == g.FAIL]
+
+def pack(target, files, force=False):
+    """Zip the format-valid files (given, or the target's output folder) into target, written atomically.
+    Files that open but hold no content (empty schedule sheets, stubs) block the zip unless force is set."""
     target = os.path.abspath(target)
     folder = os.path.dirname(target)
     picked = {}
@@ -600,6 +798,11 @@ def pack(target, files):
             skipped.append({"file": arc, "detail": r["detail"]})
     if not included:
         return {"zip": target, "error": "no format-valid file to include", "skipped": skipped}
+    tickets = content_tickets(included, folder)
+    if tickets and not force:
+        return {"zip": target, "error": "content gate: %d problem(s), the zip was not written" % len(tickets),
+                "content": tickets[:20], "skipped": skipped,
+                "hint": "fill these files and run this again; --force packs them anyway (empty parts score 0)"}
     os.makedirs(folder, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=folder, suffix=".part")
     os.close(fd)
@@ -611,12 +814,18 @@ def pack(target, files):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
-    return {"zip": target, "included": [a for a, _ in included], "skipped": skipped, "check": check(target)["detail"]}
+    result = {"zip": target, "included": [a for a, _ in included], "skipped": skipped, "check": check(target)["detail"]}
+    if tickets:
+        result["content_warnings"] = tickets[:20]
+    return result
 
-if len(sys.argv) < 2:
-    print("usage: python3 ple_zip.py ZIP [FILE ...]  (no FILE: the format-valid files in the zip's output folder)")
+FORCE = "--force" in sys.argv[1:]
+ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]  # unknown options such as --zip are ignored
+if not ARGS:
+    print("usage: python3 ple_zip.py ZIP [FILE ...] [--force]  (no FILE: the format-valid files in the zip's "
+          "output folder; empty or stub files block the zip unless --force)")
     sys.exit(2)
-result = pack(sys.argv[1], sys.argv[2:])
+result = pack(ARGS[0], ARGS[1:], FORCE)
 print("PLE_ZIP " + json.dumps(result))
 sys.exit(1 if result.get("error") else 0)
 '''
@@ -637,6 +846,34 @@ ZIP_CLEARED = ("[harness] removed {paths} before your command: it was not a vali
 ZIP_HINT = ("\n[harness] The zip step failed. `python3 {tool} <zip path>` builds the zip from the format-valid files "
             "in its output folder (or from the files listed after the zip path) and reports what it skipped.")
 MAX_ZIP_HINTS = 2
+
+# Shell-overwrite guard: before a command that may touch deliverables, the installed ple_gates.py backs up the
+# populated ones; afterwards it puts back any the command emptied or broke (the same shrink a second time is kept).
+GUARD_DIR = f"{STATE_DIR}/guard"
+GUARD_SRC = "import sys\nsys.path.insert(0, sys.argv[1])\nimport ple_gates\nsys.exit(ple_gates.main(sys.argv[2:]))"
+SCRIPT_RUN_RE = re.compile(r"\bpython3?\s+(?!-c\b|-m\b|-\s)\S+\.py\b")
+SHELL_RESTORED = ("[harness] restored {file}: this command replaced its {before} with {after}. The populated version "
+                  "is back. Edit it in place (for a workbook: openpyxl.load_workbook, change or add rows, save) instead "
+                  "of recreating it. If the smaller file is really intended, run the same command again and it stays.")
+SHELL_KEPT = "[harness] kept the new {file} ({after}, was {before}): the same shrink came twice."
+MAX_NOTE_CHUNKS = 5
+NOTE_CHUNK_CHARS = 1900  # under v0's 2000-character log line
+
+
+def note_chunks(notes: Sequence[str]) -> list[str]:
+    """Notes deduplicated (with counts) and joined into a few log-sized chunks."""
+    counts: dict[str, int] = {}
+    for n in notes:
+        counts[n] = counts.get(n, 0) + 1
+    items = [n if k == 1 else f"{n} (x{k})" for n, k in counts.items()]
+    chunks: list[str] = []
+    for item in items:
+        if chunks and len(chunks[-1]) + 3 + len(item) <= NOTE_CHUNK_CHARS:
+            chunks[-1] += " | " + item
+        else:
+            chunks.append(item[:NOTE_CHUNK_CHARS])
+    return chunks[:MAX_NOTE_CHUNKS]
+
 
 # Templates and inputs: a one-time reminder when the model writes deliverables before opening any of them.
 TEMPLATE_DIRS = ("templates", "template", "inputs", "input")
@@ -712,6 +949,15 @@ class HarnessV2(v1.HarnessV1):
         self.zips_cleared = 0
         self.zip_hints = 0
         self.zips_packed: list[str] = []
+        self.wrap_up_content_warnings = 0
+        self.shell_restored = 0
+        self.shell_kept = 0
+        self.shrink_keys: set[str] = set()  # shrinks the guard put back once; the same shrink again is kept
+        self.model_zip_packs = 0
+        self.model_zip_blocks = 0
+        self.model_checklists = 0
+        self.model_checklists_red = 0
+        self.telemetry_logged = False
         self.ledger_calls = 0
         self.ledger_paused = 0
         self.ledger_noops = 0
@@ -848,6 +1094,11 @@ class HarnessV2(v1.HarnessV1):
                                      self.contract.base_dir, self.contract.required_paths)
         self.templates = template_files([str(f.get("path", "")) for f in files], self.contract.base_dir,
                                         self.contract.required_paths)
+        try:  # lets the model run ple_gates.py with no arguments
+            await self.session.write_file(pg.DELIVERABLES_FILE, json.dumps(
+                {"required": list(self.contract.required_paths), "templates": self.templates}).encode("utf-8"))
+        except self.task_errors as exc:
+            self.notes.append(f"deliverables list not saved: {exc}")
         self.manifest["mcp"] = await self.mcp_catalog()
         if self.manifest["mcp"]:
             try:
@@ -1091,8 +1342,11 @@ class HarnessV2(v1.HarnessV1):
     async def _bash(self, args: dict[str, Any]) -> str:
         command = args["command"]
         cleared = await self._clear_corrupt_zips(command)
+        guarded = await self._snapshot_deliverables(command)
         result = await self.session.exec(command, self.deadline.exec_timeout(args.get("timeout_sec"), self.exec_cap))
         self._mark_opened(command=command)
+        self._count_tool_lines(result.get("output", ""))
+        restored = await self._restore_shrunk() if guarded else ""
         flags = (" [evaluator truncated output]" if result.get("truncated") else "") + \
                 (" [timed out]" if result.get("timed_out") else "")
         out = await self._compressed(f"{cleared}exit_code={result.get('exit_code')}{flags}\n"
@@ -1103,7 +1357,71 @@ class HarnessV2(v1.HarnessV1):
             out += ZIP_HINT.format(tool=ZIP_TOOL)
         if self._names_output_folder(command):
             out += self._template_reminder()
-        return out
+        return out + restored
+
+    def _guard_targets(self) -> list[str]:
+        """Required files (zips aside) and the dedicated folders of required files (not the project root)."""
+        roots = {self.contract.base_dir.rstrip("/"), self.workdir.rstrip("/")}
+        files = [p for p in self.contract.required_paths if not p.lower().endswith(".zip")]
+        return files + sorted({posixpath.dirname(p) for p in self.contract.required_paths} - roots)
+
+    def _may_touch_deliverables(self, command: str) -> bool:
+        """The command names a deliverable or its folder, or runs a script file that may write them."""
+        if self._names_output_folder(command) or SCRIPT_RUN_RE.search(command):
+            return True
+        names = {posixpath.basename(p) for p in self._guard_targets()}
+        return any(re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", command) for n in names if n)
+
+    async def _snapshot_deliverables(self, command: str) -> bool:
+        """Back up the populated deliverables before a command that may touch them; True when any was."""
+        if not self.contract.required_paths or not self._may_touch_deliverables(command):
+            return False
+        argv = [v1.TOOLS_DIR, "--snap", GUARD_DIR, json.dumps(self._guard_targets())]
+        try:
+            out = await self._exec(v1.build_python_command(GUARD_SRC, argv), 60)
+            line = next((ln for ln in out.get("output", "").splitlines() if ln.startswith("PLE_SNAP ")), None)
+            return bool(line and json.loads(line[len("PLE_SNAP "):]).get("guarded"))
+        except (*self.task_errors, ValueError) as exc:
+            self.notes.append(f"shell guard skipped: {exc}")
+            return False
+
+    async def _restore_shrunk(self) -> str:
+        """Put back deliverables the last command emptied or broke; returns the notices for the model."""
+        argv = [v1.TOOLS_DIR, "--restore-shrunk", GUARD_DIR, ",".join(sorted(self.shrink_keys)) or "-"]
+        try:
+            out = await self._exec(v1.build_python_command(GUARD_SRC, argv), 60)
+            line = next((ln for ln in out.get("output", "").splitlines() if ln.startswith("PLE_RESTORE ")), None)
+            events = json.loads(line[len("PLE_RESTORE "):]) if line else []
+        except (*self.task_errors, ValueError) as exc:
+            self.notes.append(f"shell guard restore skipped: {exc}")
+            return ""
+        notices = []
+        for event in events:
+            if event.get("restored"):
+                self.shell_restored += 1
+                self.shrink_keys.add(str(event["key"]))
+                notices.append(SHELL_RESTORED.format(**event))
+            elif event.get("kept"):
+                self.shell_kept += 1
+                notices.append(SHELL_KEPT.format(**event))
+        return "".join("\n" + n for n in notices)
+
+    def _count_tool_lines(self, output: str) -> None:
+        """Telemetry from the model's own runs of ple_zip.py and the ple_gates.py checklist."""
+        for line in output.splitlines():
+            mark = next((m for m in ("PLE_ZIP ", "PLE_GATES ") if line.startswith(m)), None)
+            if mark is None:
+                continue
+            try:
+                info = json.loads(line[len(mark):])
+            except ValueError:
+                continue
+            if mark == "PLE_ZIP ":
+                self.model_zip_packs += bool(info.get("included"))
+                self.model_zip_blocks += bool(info.get("content")) and not info.get("included")
+            elif info.get("mode") == "checklist":
+                self.model_checklists += 1
+                self.model_checklists_red += bool(info.get("red"))
 
     def _names_output_folder(self, command: str) -> bool:
         """The command mentions a dedicated deliverable folder (not the project root), as a full or relative path."""
@@ -1165,10 +1483,12 @@ class HarnessV2(v1.HarnessV1):
             return (f"[unchanged: same bytes (sha256 {key[0][:12]}) and range as your earlier read of "
                     f"{self.read_hashes[key]}; use that result]")
         self.read_hashes[key] = args["path"]
-        binary = v1.describe_binary(args["path"], data)
-        if binary:
-            return binary
-        text = data.decode("utf-8", errors="replace")
+        rendered = render_document(args["path"], data)
+        if rendered is None:
+            binary = v1.describe_binary(args["path"], data)
+            if binary:
+                return binary
+        text = rendered if rendered is not None else data.decode("utf-8", errors="replace")
         chunk = text[offset:offset + limit]
         rest = len(text) - offset - len(chunk)
         return chunk + (f"\n[{rest} more characters; read again with offset={offset + len(chunk)}]" if rest > 0 else "")
@@ -1310,7 +1630,7 @@ class HarnessV2(v1.HarnessV1):
 
     async def run_gates(self, args: dict[str, Any]) -> pg.Report | None:
         """ple_gates.py in the container; None when it could not run (the gate then does not block)."""
-        spec = {"ledger": self.ledger.current(), "summary": args.get("summary", "")}
+        spec = {"ledger": self.ledger.current(), "summary": args.get("summary", ""), "templates": self.templates}
         geometry = v1.resolve_path(args["geometry"], self.contract.base_dir) if args.get("geometry") else ""
         try:
             await self.session.write_file(SPEC_PATH, json.dumps(spec).encode("utf-8"))
@@ -1439,6 +1759,35 @@ class HarnessV2(v1.HarnessV1):
                 except (*self.task_errors, ValueError) as exc:
                     self.notes.append(f"zip packing failed: {exc}")
         await super().finalize()  # v1 salvage still covers what packing could not fix
+        await self.report_telemetry()
+
+    def telemetry(self) -> dict[str, Any]:
+        """Counters of every guard, gate and packing step, for the run log."""
+        return {
+            "work_requests": self.work_calls, "deliverable_guard_fired": self.guard_fired,
+            "ledger_calls": self.ledger_calls, "ledger_paused": self.ledger_paused, "ledger_noops": self.ledger_noops,
+            "text_tool_calls": self.text_calls, "rejected_calls": self.rejected_calls,
+            "write_overwrites_refused": self.overwrites_refused, "shell_overwrites_restored": self.shell_restored,
+            "shell_overwrites_kept": self.shell_kept, "corrupt_zips_cleared": self.zips_cleared,
+            "zip_hints": self.zip_hints, "model_zip_packs": self.model_zip_packs,
+            "model_zip_blocked_by_content": self.model_zip_blocks, "model_gate_checklists": self.model_checklists,
+            "model_gate_checklists_red": self.model_checklists_red, "finish_gate_runs": len(self.gate_fps),
+            "finish_gate_red": sum(fp != "green" for fp in self.gate_fps),
+            "last_gate_red": bool(self.last_gate and self.last_gate.red), "thrash_tripped": self.thrash_tripped,
+            "template_reminded": self.template_reminded, "survey_holds": self.survey_holds,
+            "zips_packed_at_wrap_up": len(self.zips_packed),
+            "wrap_up_content_warnings": self.wrap_up_content_warnings, "compactions": self.compactions,
+            "critic_rounds": len(self.critic_tickets), "notes": len(self.notes),
+        }
+
+    async def report_telemetry(self) -> None:
+        """Once per run: one PLE_TELEMETRY JSON line and the notes, into the evaluator's run log."""
+        if self.telemetry_logged:
+            return
+        self.telemetry_logged = True
+        await self._safe_log("PLE_TELEMETRY " + json.dumps(self.telemetry(), sort_keys=True))
+        for chunk in note_chunks(self.notes):
+            await self._safe_log("PLE_NOTES " + chunk)
 
     async def pack_zips(self) -> list[str]:
         """Rebuild each required .zip that does not open as a valid zip from the format-valid files of its output
@@ -1456,14 +1805,18 @@ class HarnessV2(v1.HarnessV1):
             files = [] if walk else [p for p in self.written if p != path and not p.lower().endswith(".zip")]
             if not walk and not files:
                 continue
-            out = await self._exec(v1.build_python_command(PACK_SRC, [path, *files]), 60)
+            # --force: at wrap-up a zip with thin parts beats no zip; the content warnings go to the notes.
+            out = await self._exec(v1.build_python_command(PACK_SRC, ["--force", path, *files]), 60)
             line = next((ln for ln in out.get("output", "").splitlines() if ln.startswith("PLE_ZIP ")), "")
             packed = json.loads(line[len("PLE_ZIP "):]) if line else {}
             if packed.get("included"):
                 self.zips_packed.append(path)
                 skipped = ", ".join(s["file"] for s in packed.get("skipped", []))
+                warnings = packed.get("content_warnings") or []
+                self.wrap_up_content_warnings += len(warnings)
                 self.notes.append(f"packed {path} from {len(packed['included'])} valid files"
-                                  + (f" (skipped invalid: {skipped})" if skipped else ""))
+                                  + (f" (skipped invalid: {skipped})" if skipped else "")
+                                  + (f" (content warnings: {'; '.join(warnings)[:300]})" if warnings else ""))
             else:
                 self.notes.append(f"zip not packed: {packed.get('error') or out.get('output', '')[-200:]}")
         return self.zips_packed

@@ -1,12 +1,15 @@
 """Deterministic pre-finish checkers for PLE deliverables. Standard library only.
 
 The same file runs harness-side (imported) and inside any task image (shipped to
-/tmp/ple_tools/ple_gates.py and run as `python3 ple_gates.py SPEC.json`). Every
-check is fail-closed: a claim with no evidence is a failure, not a pass.
+/tmp/ple_tools/ple_gates.py). The harness runs it as `python3 ple_gates.py SPEC.json`;
+the model can run it with no arguments (or with deliverable paths) for a PASS/FAIL
+checklist. Every check is fail-closed: a claim with no evidence is a failure, not a pass.
 
     register  every ledger constraint maps to a deliverable row or cell with a verdict
     units     numeric predicates carry compatible units on both sides; verdicts match numbers
     formulas  workbook cells hold no #REF!/#DIV/0!-style errors and no uncalculated formulas
+    content   deliverables hold real content: schedule sheets have data rows (beyond their
+              template), registers are not empty, documents, PDFs and drawings are not stubs
     reconcile one labelled quantity has one value across artifacts and the closing summary
     geometry  no solid overlaps another beyond tolerance (same service included), clearances,
               one connected network per service
@@ -17,21 +20,24 @@ Geometry input is a neutral JSON (axis-aligned boxes per element; see `check_geo
 
 from __future__ import annotations
 
+import base64
 import csv
 import hashlib
 import io
 import json
 import math
+import os
 import re
 import sys
 import zipfile
+import zlib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 FAIL, WARN = "fail", "warn"
 TEXT_EXT = (".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".html", ".xml", ".py")
-DOC_EXT = (".docx", ".xlsx", ".xlsm", ".dxf") + TEXT_EXT
+DOC_EXT = (".docx", ".xlsx", ".xlsm", ".dxf", ".pdf") + TEXT_EXT
 DRIFT_TOL = 0.005
 VERDICT = re.compile(r"\b(PASS|FAIL|OK|NG|COMPLIES|COMPLIANT|SATISFIED|NOT SATISFIED|EXCEEDS)\b", re.I)
 PLACEHOLDER = re.compile(r"\b(TBD|TBC|TODO|FIXME|XXX|lorem ipsum|placeholder|to be determined|to be confirmed)\b|\?\?\?",
@@ -157,8 +163,10 @@ def read_xlsx(data: bytes) -> dict[str, list[Cell]]:
         targets = {}
         if "xl/_rels/workbook.xml.rels" in names:
             rels = z.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
-            for rid, target in re.findall(r'<Relationship[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"', rels):
-                targets[rid] = "xl/" + target.lstrip("/").removeprefix("xl/")
+            for attrs in re.findall(r"<Relationship\b([^>]*)>", rels):  # attribute order varies (openpyxl: Target first)
+                rid, target = re.search(r'\bId="([^"]+)"', attrs), re.search(r'\bTarget="([^"]+)"', attrs)
+                if rid and target:
+                    targets[rid.group(1)] = "xl/" + target.group(1).lstrip("/").removeprefix("xl/")
         order = []
         if "xl/workbook.xml" in names:
             wb = z.read("xl/workbook.xml").decode("utf-8", "replace")
@@ -212,6 +220,87 @@ def read_dxf_text(data: bytes) -> str:
     return "\n".join(out)
 
 
+def dxf_entities(data: bytes) -> tuple[int, int]:
+    """(entities, text entities) in the ENTITIES section of an ASCII DXF."""
+    lines = data.decode("utf-8", "replace").splitlines()
+    count = texts = 0
+    in_entities = section_name_next = False
+    for code, value in zip(lines[0::2], lines[1::2]):
+        code, value = code.strip(), value.strip()
+        if code == "0" and value == "SECTION":
+            section_name_next = True
+        elif section_name_next and code == "2":
+            in_entities, section_name_next = value == "ENTITIES", False
+        elif code == "0" and value == "ENDSEC":
+            in_entities = False
+        elif in_entities and code == "0":
+            count += 1
+            texts += value in ("TEXT", "MTEXT", "ATTRIB")
+    return count, texts
+
+
+_PDF_STREAM = re.compile(rb"(?<!end)stream\r?\n")
+_PDF_TEXT_BLOCK = re.compile(rb"\bBT\b(.*?)\bET\b", re.S)
+_PDF_STRING = re.compile(rb"\(((?:\\.|[^\\()])*)\)|<([0-9A-Fa-f\s]+)>", re.S)
+_PDF_ESCAPES = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"", b"f": b"", b"\n": b"", b"\r": b""}
+
+
+def _pdf_unescape(literal: bytes) -> bytes:
+    def one(m: re.Match[bytes]) -> bytes:
+        seq = m.group(1)
+        return bytes([int(seq, 8) & 255]) if seq[:1].isdigit() else _PDF_ESCAPES.get(seq, seq)
+
+    return re.sub(rb"\\([0-7]{1,3}|.)", one, literal, flags=re.S)
+
+
+_PDF_FILTER = re.compile(rb"/Filter\s*(\[[^\]]*\]|/\w+)")
+
+
+def _pdf_decode(header: bytes, body: bytes) -> bytes | None:
+    """The stream body after its filters (Flate, ASCII85, ASCIIHex, in order); None for any other filter."""
+    m = _PDF_FILTER.search(header)
+    for name in re.findall(rb"/(\w+)", m.group(1)) if m else []:
+        if name in (b"FlateDecode", b"Fl"):
+            body = zlib.decompressobj().decompress(body)
+        elif name in (b"ASCII85Decode", b"A85"):
+            body = base64.a85decode(body.strip().removeprefix(b"<~").split(b"~>")[0], ignorechars=b" \t\r\n\x0b\x0c")
+        elif name in (b"ASCIIHexDecode", b"AHx"):
+            digits = re.sub(rb"[^0-9A-Fa-f]", b"", body.split(b">")[0])
+            body = bytes.fromhex((digits + b"0" * (len(digits) % 2)).decode())
+        else:
+            return None  # images and other encodings hold no text we can read
+    return body
+
+
+def read_pdf_text(data: bytes) -> str:
+    """Approximate text of a PDF's page streams (plain, Flate, ASCII85): enough to tell a stub from a report.
+
+    Glyph-coded (CID) strings come out as stand-in characters, so the length is right and the words are not.
+    """
+    blocks = []
+    for m in _PDF_STREAM.finditer(data):
+        end = data.find(b"endstream", m.end())
+        if end < 0:
+            break
+        header = data[max(data.rfind(b"obj", 0, m.start()), 0):m.start()]
+        try:
+            body = _pdf_decode(header, data[m.end():end])
+        except (zlib.error, ValueError):  # binascii.Error is a ValueError
+            continue
+        if body is None:
+            continue
+        for block in _PDF_TEXT_BLOCK.findall(body):
+            parts = []
+            for literal, hexa in _PDF_STRING.findall(block):
+                if hexa:
+                    digits = re.sub(rb"\s", b"", hexa)
+                    parts.append("." * (len(digits) // (4 if len(digits) % 4 == 0 else 2)))
+                else:
+                    parts.append(_pdf_unescape(literal).decode("latin-1"))
+            blocks.append("".join(parts))
+    return "\n".join(b for b in blocks if b.strip())
+
+
 @dataclass
 class Artifact:
     name: str
@@ -229,6 +318,8 @@ class Artifact:
             return read_docx(self.data)
         if self.ext == ".dxf":
             return read_dxf_text(self.data)
+        if self.ext == ".pdf":
+            return read_pdf_text(self.data)
         return self.data.decode("utf-8", "replace")
 
     def rows(self) -> list[tuple[str, list[str]]]:
@@ -503,6 +594,8 @@ def check_reconcile(artifacts: list[Artifact], summary: str, report: Report, tol
     """
     seen: dict[tuple[str, tuple], dict[str, list[tuple[float, str]]]] = {}
     for art in artifacts:
+        if art.ext == ".pdf":
+            continue  # extracted PDF text splits labels from numbers too often to compare values
         rows = art.rows() if art.ext in (".xlsx", ".xlsm", ".csv") else None
         text = "" if art.ext in (".xlsx", ".xlsm", ".csv") else art.text()
         for key, value, dim, where in labelled_quantities(art.name, text, rows):
@@ -539,6 +632,137 @@ def _add_hedge(report: Report, text: str, where: str, deliverable: bool = False)
         report.add("text", "hedge", FAIL, f"{where}: {text.strip()[:160]}", where)
     elif severity == WARN:
         report.add("text", "caveat", WARN, f"{where}: {text.strip()[:160]}", where)
+
+
+# ---------------------------------------------------------------------------
+# content: real content, not empty templates or stubs
+# ---------------------------------------------------------------------------
+
+MIN_TEXT_CHARS = 40  # non-whitespace characters: a shorter .md/.txt/.docx deliverable is a stub
+MIN_PDF_TEXT_CHARS = 200  # readable text in a PDF; less is a stub unless the PDF is large (drawings, scans)
+LARGE_PDF_BYTES = 20_000
+MIN_DXF_ENTITIES = 3
+TABLE_EXT = (".xlsx", ".xlsm", ".csv")
+DEFAULT_SHEET = re.compile(r"^Sheet\d*$", re.I)
+TEMPLATE_DIRS = ("templates", "template", "inputs", "input")
+TEMPLATE_AFFIX = re.compile(r"(?:^|[_\- ])template(?:[_\- ]|$)", re.I)
+Grid = dict[tuple[int, int], str]  # (row, column) -> non-empty cell text
+
+
+def _non_blank(text: str) -> int:
+    return len(re.sub(r"\s+", "", text))
+
+
+def table_grids(art: Artifact) -> dict[str, Grid]:
+    """{sheet: non-empty cells}; a CSV is one sheet named ''. Formula cells count even without a cached value."""
+    if art.ext == ".csv":
+        grid: Grid = {}
+        for r, row in enumerate(csv.reader(io.StringIO(art.text())), start=1):
+            grid.update({(r, c): v.strip() for c, v in enumerate(row, start=1) if v.strip()})
+        return {"": grid}
+    out: dict[str, Grid] = {}
+    for sheet, cells in read_xlsx(art.data).items():
+        grid = {}
+        for cell in cells:
+            value = (cell.value or "").strip() or (f"={cell.formula}" if cell.formula else "")
+            if value:
+                col, row = _col_row(cell.ref)
+                grid[(row, col)] = value
+        out[sheet] = grid
+    return out
+
+
+def _table_key(name: str) -> str:
+    """'out.zip::lateral_schedule.xlsx' and 'templates/lateral_schedule_template.xlsx' share one key."""
+    path = Path(name.split("::")[-1].replace("\\", "/"))
+    return TEMPLATE_AFFIX.sub("_", path.stem).strip("_- ").lower() + path.suffix.lower()
+
+
+def _is_table(grid: Grid) -> bool:
+    """A sheet laid out as a table (some row has two or more cells), not a page of notes."""
+    rows: dict[int, int] = {}
+    for r, _c in grid:
+        rows[r] = rows.get(r, 0) + 1
+    return any(n >= 2 for n in rows.values())
+
+
+def _sheet_label(art: Artifact, sheet: str) -> str:
+    return art.name if sheet == "" else f"{art.name} sheet {sheet!r}"
+
+
+def _register_hint(art: Artifact) -> str:
+    return " (a register needs one row per constraint)" if "register" in art.name.lower() else ""
+
+
+def _check_table_content(art: Artifact, template: Artifact | None, report: Report) -> None:
+    sheets = table_grids(art)
+    if not sheets:
+        report.add("content", "no_sheets", FAIL, f"{art.name} has no worksheets", art.name)
+        return
+    covered: set[str] = set()
+    if template is not None:
+        by_name = {s.lower(): s for s in sheets}
+        for t_sheet, t_grid in table_grids(template).items():
+            covered.add(t_sheet.lower())
+            if not _is_table(t_grid):
+                continue  # instructions or notes: nothing to fill
+            sheet = by_name.get(t_sheet.lower())
+            where = _sheet_label(art, t_sheet)
+            if sheet is None:
+                report.add("content", "missing_sheet", FAIL, f"{art.name} has no sheet {t_sheet!r}, which the "
+                           f"template {template.name.split('::')[-1]} has: keep the template's sheets", where)
+                continue
+            filled = sum(1 for k, v in sheets[sheet].items() if t_grid.get(k) != v)
+            if not filled:
+                report.add("content", "template_unfilled", FAIL, f"{where} holds nothing beyond the template: fill "
+                           f"its rows with computed values{_register_hint(art)}", where)
+    for sheet, grid in sheets.items():
+        if sheet.lower() in covered:
+            continue
+        where = _sheet_label(art, sheet)
+        rows = sorted({r for r, _c in grid})
+        if not rows:
+            if DEFAULT_SHEET.match(sheet) and len(sheets) > 1:
+                report.add("content", "unused_sheet", WARN, f"{where} is an empty default sheet: delete it", where)
+            else:
+                report.add("content", "empty_sheet", FAIL, f"{where} is empty: 0 data rows{_register_hint(art)}", where)
+        elif len(rows) == 1:
+            if sum(1 for r, _c in grid if r == rows[0]) >= 2:
+                report.add("content", "header_only", FAIL, f"{where} has a header row and 0 data rows: add the "
+                           f"computed rows{_register_hint(art)}", where)
+            else:
+                report.add("content", "note_only", WARN, f"{where} holds a single cell", where)
+
+
+def check_content(artifacts: list[Artifact], report: Report, templates: list[Artifact] | None = None) -> None:
+    """Deliverables hold real content: tables have data rows (beyond their template's), text, PDFs and
+    drawings are more than stubs. A table's template is the template file with the same name less 'template'."""
+    by_key = {_table_key(t.name): t for t in templates or [] if t.ext in TABLE_EXT}
+    for art in artifacts:
+        try:
+            if art.ext in TABLE_EXT:
+                _check_table_content(art, by_key.get(_table_key(art.name)), report)
+            elif art.ext in (".md", ".txt", ".docx"):
+                n = _non_blank(art.text())
+                if n < MIN_TEXT_CHARS:
+                    report.add("content", "stub", FAIL, f"{art.name} holds only {n} characters of text: write the "
+                               "actual content", art.name)
+            elif art.ext == ".pdf":
+                n = _non_blank(read_pdf_text(art.data))
+                if n < MIN_PDF_TEXT_CHARS:
+                    big = len(art.data) >= LARGE_PDF_BYTES
+                    report.add("content", "little_text" if big else "stub", WARN if big else FAIL,
+                               f"{art.name} holds {n} characters of readable text ({len(art.data)} bytes): "
+                               "write the calculations or report into it", art.name)
+            elif art.ext == ".dxf":
+                entities, texts = dxf_entities(art.data)
+                if entities < MIN_DXF_ENTITIES:
+                    report.add("content", "stub", FAIL, f"{art.name} has {entities} drawing entities: draw the "
+                               "layout (lines, polylines, labels)", art.name)
+                elif not texts:
+                    report.add("content", "no_labels", WARN, f"{art.name} has no text labels", art.name)
+        except (zipfile.BadZipFile, KeyError, ValueError) as exc:
+            report.add("content", "unreadable", FAIL, f"{art.name} cannot be read: {exc}", art.name)
 
 
 def _overlap_depth(a: dict[str, Any], b: dict[str, Any]) -> float:
@@ -625,11 +849,12 @@ def check_geometry(geometry: dict[str, Any], report: Report) -> None:
                 report.add("geometry", "entry_unreached", FAIL, f"service {service} never reaches its entry {entry}", service)
 
 
-CHECKS = ("register", "units", "formulas", "reconcile", "text", "geometry")
+CHECKS = ("register", "units", "formulas", "content", "reconcile", "text", "geometry")
 
 
 def run(spec: dict[str, Any], artifacts: list[Artifact] | None = None, only: tuple[str, ...] = CHECKS) -> Report:
-    """Run the checkers in `only`; spec keys: ledger, artifacts (paths), summary, geometry (path or dict), drift_tol.
+    """Run the checkers in `only`; spec keys: ledger, artifacts (paths), summary, geometry (path or dict),
+    drift_tol, templates (paths of the task's template tables, for the content check).
 
     `artifacts` may be passed in memory instead of the spec's paths.
     """
@@ -644,6 +869,8 @@ def run(spec: dict[str, Any], artifacts: list[Artifact] | None = None, only: tup
         check_units(ledger, report)
     if "formulas" in only:
         check_formulas(artifacts, report)
+    if "content" in only:
+        check_content(artifacts, report, load_artifacts(spec.get("templates") or []))
     if "reconcile" in only:
         check_reconcile(artifacts, spec.get("summary", ""), report, float(spec.get("drift_tol", DRIFT_TOL)))
     if "text" in only:
@@ -673,22 +900,315 @@ def extract(paths: list[str], max_chars: int) -> dict[str, str]:
 MAX_PRINTED_TICKETS = 50
 
 
-def summary_line(mark: str, report: Report, path: str) -> str:
+def summary_line(mark: str, report: Report, path: str, **extra: Any) -> str:
     """One short stdout line; the full report lives in a file, because exec output is capped (100 KB)."""
     return mark + " " + json.dumps({"red": report.red, "fingerprint": report.fingerprint(),
-                                    "count": len(report.findings), "report": path})
+                                    "count": len(report.findings), "report": path, **extra})
+
+
+# ---------------------------------------------------------------------------
+# checklist mode: no spec needed, deliverables are found on disk
+# ---------------------------------------------------------------------------
+
+STATE_DIR = "/tmp/ple_state"
+DELIVERABLES_FILE = f"{STATE_DIR}/deliverables.json"  # the harness writes {"required": [...], "templates": [...]}
+LEDGER_FILE = f"{STATE_DIR}/constraints.json"
+PACK_DIRS = ("output", "outputs", "deliverables")
+SEARCH_ROOTS = ("/filesystem", "/app", "/workspace")
+SKIP_DIRS = {"node_modules", "__pycache__", "site-packages", "proc", "sys", "dev", ".git"}
+SPEC_KEYS = {"ledger", "summary", "artifacts", "geometry", "templates"}
+TOOLS_HINT = "/tmp/ple_tools"
+USAGE = """usage:
+  python3 ple_gates.py                     check the deliverables found on disk; PASS/FAIL checklist (exit 1 on FAIL)
+  python3 ple_gates.py PATH [PATH ...]     the same for given files, folders or zips
+  python3 ple_gates.py SPEC.json [ARTIFACTS_JSON] [GEOMETRY]   the harness's full gate (writes gates_report.json)
+  python3 ple_gates.py --geometry GEOMETRY.json                clash and topology self-check
+  python3 ple_gates.py --extract ARTIFACTS_JSON MAX_CHARS [OUT]"""
+
+
+def _load_spec(arg: str) -> dict[str, Any] | None:
+    """A harness gate spec (a JSON object with spec keys); None for anything else, such as a deliverable."""
+    if not arg.lower().endswith(".json"):
+        return None
+    try:
+        data = json.loads(Path(arg).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and SPEC_KEYS & data.keys() else None
+
+
+def _read_json(path: str) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def find_output_dirs(roots: list[str], max_depth: int = 3) -> list[str]:
+    """Folders named output/outputs/deliverables (holding files) under the roots, at most max_depth down."""
+    found: list[str] = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        base = os.path.abspath(root).rstrip(os.sep).count(os.sep)
+        for cur, dirs, files in os.walk(root):
+            depth = os.path.abspath(cur).count(os.sep) - base
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS)
+            if os.path.basename(cur).lower() in PACK_DIRS and files:
+                found.append(os.path.abspath(cur))
+                dirs[:] = []
+            elif depth >= max_depth:
+                dirs[:] = []
+    return list(dict.fromkeys(found))
+
+
+def find_templates(paths: list[str], max_up: int = 3) -> list[str]:
+    """Template and input tables near the deliverables: <ancestor>/templates|inputs/**.xlsx|csv."""
+    found: list[str] = []
+    for p in paths:
+        for ancestor in list(Path(os.path.abspath(p)).parents)[:max_up]:
+            try:
+                folders = [d for d in ancestor.iterdir() if d.is_dir() and d.name.lower() in TEMPLATE_DIRS]
+            except OSError:
+                continue
+            for folder in folders:
+                found += [str(f) for f in sorted(folder.rglob("*")) if f.is_file() and f.suffix.lower() in TABLE_EXT]
+    return list(dict.fromkeys(found))[:50]
+
+
+def discover(paths: list[str]) -> tuple[list[str], list[str], str]:
+    """(deliverable targets, template paths, where they came from)."""
+    if paths:
+        return paths, find_templates(paths), "the given paths"
+    declared = _read_json(DELIVERABLES_FILE)
+    if isinstance(declared, dict) and declared.get("required"):
+        targets = []
+        for p in declared["required"]:
+            if os.path.exists(p):
+                targets.append(p)
+            elif p.lower().endswith(".zip") and os.path.isdir(os.path.dirname(p)):
+                targets.append(os.path.dirname(p))  # not zipped yet: check the files that will go in
+        return list(dict.fromkeys(targets)), list(declared.get("templates") or []), "the task's required paths"
+    roots = [os.getcwd(), *SEARCH_ROOTS]
+    targets = find_output_dirs(roots)
+    return targets, find_templates(targets), "output folders under " + ", ".join(r for r in roots if os.path.isdir(r))
+
+
+def _loose_files(folder: str) -> list[Path]:
+    return [f for f in sorted(Path(folder).rglob("*")) if f.is_file() and not f.name.startswith(".")
+            and f.suffix.lower() not in (".zip", ".part")]
+
+
+def expand_targets(targets: list[str], report: Report) -> list[str]:
+    """Files to load. A folder with a zip is checked as that zip (what gets graded), and loose files the zip
+    lacks or holds an older copy of are flagged; a folder without one is checked file by file."""
+    out: list[str] = []
+    for target in targets:
+        path = Path(target)
+        if path.is_dir():
+            zips = sorted(path.glob("*.zip"))
+            out += [str(z) for z in zips] if zips else [str(f) for f in _loose_files(target)]
+        elif path.is_file():
+            out.append(target)
+        else:
+            report.add("content", "missing", FAIL, f"{target} does not exist", target)
+    checked = []
+    for p in dict.fromkeys(out):
+        if not p.lower().endswith(".zip"):
+            checked.append(p)
+            continue
+        try:
+            with zipfile.ZipFile(p) as z:
+                members = {Path(i.filename).name: i.file_size for i in z.infolist() if not i.is_dir()}
+        except (zipfile.BadZipFile, OSError) as exc:
+            report.add("content", "bad_zip", FAIL, f"{p} is not a valid zip ({exc}): rebuild it with "
+                       f"python3 {TOOLS_HINT}/ple_zip.py {p}", p)
+            continue
+        checked.append(p)
+        if os.path.basename(os.path.dirname(p)).lower() in PACK_DIRS:
+            for f in _loose_files(os.path.dirname(p)):
+                if f.name not in members:
+                    report.add("content", "not_in_zip", WARN, f"{f.name} is next to {Path(p).name} but not in it: "
+                               f"rebuild the zip with python3 {TOOLS_HINT}/ple_zip.py {p}", str(f))
+                elif members[f.name] != f.stat().st_size:
+                    report.add("content", "stale_zip", WARN, f"{Path(p).name} holds an older {f.name}: rebuild "
+                               f"the zip with python3 {TOOLS_HINT}/ple_zip.py {p}", str(f))
+    return checked
+
+
+def checklist_text(report: Report, checks: tuple[str, ...], files: list[str], origin: str) -> str:
+    fails = [f for f in report.findings if f.severity == FAIL]
+    warns = [f for f in report.findings if f.severity == WARN]
+    names = ", ".join(n.replace("\\", "/").rsplit("/", 1)[-1] for n in files)
+    lines = [f"PLE checklist: {len(files)} deliverable file(s) from {origin}: {names[:400] or 'none'}"]
+    lines += [f"FAIL {f.check}: {f.message}" for f in fails[:MAX_PRINTED_TICKETS]]
+    if len(fails) > MAX_PRINTED_TICKETS:
+        lines.append(f"... and {len(fails) - MAX_PRINTED_TICKETS} more FAIL lines")
+    lines += [f"WARN {f.check}: {f.message}" for f in warns[:15]]
+    failed = {f.check for f in fails}
+    lines += [f"PASS {c}" for c in checks if c not in failed]
+    if fails:
+        lines.append(f"RESULT: FAIL ({len(fails)}). Fix each FAIL in the files (python3 with openpyxl, ezdxf or "
+                     f"reportlab), rebuild the zip with python3 {TOOLS_HINT}/ple_zip.py <zip>, then run this again.")
+    else:
+        lines.append("RESULT: PASS (these checks do not judge the engineering: check your numbers against the task).")
+    return "\n".join(lines)
+
+
+def checklist(argv: list[str]) -> int:
+    """No spec: find the deliverables, run the checks that need no closing summary, print a checklist."""
+    paths = [a for a in argv if not a.startswith("-")]
+    targets, templates, origin = discover(paths)
+    pre = Report()
+    files = expand_targets(targets, pre)
+    if not files and not pre.findings:
+        pre.add("content", "no_deliverables", FAIL, f"no deliverable found in {origin}: pass the files or the zip, "
+                "for example python3 ple_gates.py output/submission.zip")
+    ledger_doc = _read_json(LEDGER_FILE)
+    ledger = ledger_doc.get("current", []) if isinstance(ledger_doc, dict) else []
+    checks = ("formulas", "content", "text", "reconcile") + (("register", "units") if ledger else ())
+    report = run({"ledger": ledger, "templates": templates, "summary": ""}, load_artifacts(files), only=checks)
+    report.findings = pre.findings + report.findings
+    print(checklist_text(report, checks, files, origin))
+    print(summary_line("PLE_GATES", report, "", mode="checklist"))
+    return 1 if report.red else 0
+
+
+# ---------------------------------------------------------------------------
+# shell-overwrite guard: snapshot deliverables before a command, restore any it emptied
+# ---------------------------------------------------------------------------
+
+GUARD_MIN = {"rows": 2, "chars": 200, "entities": 5}  # smaller files are not worth guarding
+SHRINK_FACTOR = 4  # a command that leaves less than a quarter of the content emptied the file
+MAX_GUARD_BYTES = 50_000_000
+
+
+def data_rows(grids: dict[str, Grid]) -> int:
+    """Non-empty rows below each sheet's first (header) row."""
+    return sum(max(0, len({r for r, _c in g}) - 1) for g in grids.values())
+
+
+def content_metrics(name: str, data: bytes) -> dict[str, Any] | None:
+    """{ok, score, unit}: whether the file opens as its format and how much content it holds; None if unguarded."""
+    ext = Path(name).suffix.lower()
+    units = {".xlsx": "rows", ".xlsm": "rows", ".csv": "rows", ".docx": "chars", ".md": "chars", ".txt": "chars",
+             ".pdf": "chars", ".dxf": "entities"}
+    if ext not in units:
+        return None
+    art = Artifact(name, data)
+    try:
+        if ext in TABLE_EXT:
+            score = data_rows(table_grids(art))
+        elif ext == ".pdf":
+            if not data.startswith(b"%PDF"):
+                raise ValueError("not a pdf")
+            score = _non_blank(read_pdf_text(data))
+        elif ext == ".dxf":
+            body = data.decode("utf-8", "replace")
+            if "SECTION" not in body or "EOF" not in body:
+                raise ValueError("not a dxf")
+            score = dxf_entities(data)[0]
+        else:
+            score = _non_blank(art.text())
+    except (zipfile.BadZipFile, KeyError, ValueError):
+        return {"ok": False, "score": 0, "unit": units[ext]}
+    return {"ok": True, "score": score, "unit": units[ext]}
+
+
+def _describe(m: dict[str, Any] | None) -> str:
+    return "a file that does not open" if not m or not m["ok"] else f"{m['score']} {m['unit']}"
+
+
+def _guard_files(targets: list[str]) -> list[str]:
+    files: list[str] = []
+    for t in targets:
+        if os.path.isdir(t):
+            files += [str(f) for f in _loose_files(t)]
+        elif os.path.isfile(t):
+            files.append(t)
+    return list(dict.fromkeys(files))
+
+
+def snapshot(folder: str, targets: list[str]) -> list[dict[str, Any]]:
+    """Back up each populated deliverable (files, or the files of folders) into `folder`; returns the entries."""
+    os.makedirs(folder, exist_ok=True)
+    entries = []
+    for p in _guard_files(targets):
+        if os.path.getsize(p) > MAX_GUARD_BYTES:
+            continue
+        data = Path(p).read_bytes()
+        m = content_metrics(p, data)
+        if not m or not m["ok"] or m["score"] < GUARD_MIN[m["unit"]]:
+            continue
+        backup = os.path.join(folder, f"{len(entries)}.bak")
+        Path(backup).write_bytes(data)
+        entries.append({"path": p, "backup": backup, **m})
+    Path(folder, "snap.json").write_text(json.dumps(entries), encoding="utf-8")
+    return entries
+
+
+def shrink_key(path: str, after: dict[str, Any] | None) -> str:
+    """Identifies 'this file shrunk to this much' across attempts. Not the bytes: openpyxl, reportlab and ezdxf
+    stamp times and ids, so the same intended result never has the same bytes twice."""
+    return hashlib.sha256(f"{path}|{_describe(after)}".encode("utf-8")).hexdigest()[:16]
+
+
+def restore_shrunk(folder: str, keep: set[str]) -> list[dict[str, Any]]:
+    """Put back every snapshotted file the last command broke or emptied, unless the same shrink (file and
+    new size, see shrink_key) is in `keep`: the model insisted. Deleted files stay deleted. The snapshot is removed."""
+    snap = Path(folder, "snap.json")
+    entries = _read_json(str(snap)) or []
+    events = []
+    for e in entries:
+        path = Path(e["path"])
+        if path.is_file():
+            data = path.read_bytes()
+            after = content_metrics(e["path"], data)
+            if not (after and after["ok"] and after["score"] * SHRINK_FACTOR >= e["score"]):
+                key = shrink_key(e["path"], after)
+                event: dict[str, Any] = {"file": path.name, "before": _describe(e), "after": _describe(after),
+                                         "key": key}
+                if key in keep:
+                    event["kept"] = True
+                else:
+                    tmp = path.with_name(path.name + ".ple-restore")
+                    tmp.write_bytes(Path(e["backup"]).read_bytes())
+                    os.replace(tmp, path)
+                    event["restored"] = True
+                events.append(event)
+        Path(e["backup"]).unlink(missing_ok=True)
+    snap.unlink(missing_ok=True)
+    return events
 
 
 def main(argv: list[str]) -> int:
-    """Command line, three modes. Full results go to files; stdout carries one short line.
+    """Command line. Full results go to files; stdout carries one short line (exec output is capped).
 
+    (no arguments) or PATH ...                  checklist: the deliverables on disk (the task's required
+                                                paths when the harness recorded them), PASS/FAIL lines and a
+                                                PLE_GATES summary line; exit 1 when red
     SPEC.json [ARTIFACTS_JSON] [GEOMETRY]       all gates; writes gates_report.json next to SPEC.json and
                                                 prints one PLE_GATES summary line (exit 0)
     --geometry GEOMETRY.json                    clash and topology kernel only, for self-checks: up to 50
                                                 tickets and a PLE_GATES summary line; exit 1 when red
     --extract ARTIFACTS_JSON MAX_CHARS [OUT]    plain-text extracts; with OUT they are written there and
                                                 PLE_EXTRACT names the file, else PLE_EXTRACT carries them
+    --snap DIR TARGETS_JSON                     back up populated deliverables (PLE_SNAP)
+    --restore-shrunk DIR [SHA,SHA]              restore files the last command emptied (PLE_RESTORE)
     """
+    if argv and argv[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0
+    if argv and argv[0] == "--snap" and len(argv) >= 3:
+        print("PLE_SNAP " + json.dumps({"guarded": len(snapshot(argv[1], json.loads(argv[2])))}))
+        return 0
+    if argv and argv[0] == "--restore-shrunk" and len(argv) >= 2:
+        keep = {s for s in (argv[2] if len(argv) > 2 else "").split(",") if s and s != "-"}
+        print("PLE_RESTORE " + json.dumps(restore_shrunk(argv[1], keep)))
+        return 0
+    if argv and argv[0] in ("--extract", "--geometry") and len(argv) < (3 if argv[0] == "--extract" else 2):
+        print(f"{argv[0]} is missing its arguments\n{USAGE}")
+        return 2
     if argv and argv[0] == "--extract":
         extracts = extract(json.loads(argv[1]), int(argv[2]))
         if len(argv) > 3:
@@ -706,8 +1226,10 @@ def main(argv: list[str]) -> int:
             print(f"... and {len(report.findings) - MAX_PRINTED_TICKETS} more")
         print(summary_line("PLE_GATES", report, ""))
         return 1 if report.red else 0
+    spec = _load_spec(argv[0]) if argv else None
+    if spec is None:  # no spec: deliverable paths, a folder, a zip, or nothing at all
+        return checklist(argv)
     spec_path = Path(argv[0])
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
     if len(argv) > 1:
         spec["artifacts"] = json.loads(argv[1])
     if len(argv) > 2 and argv[2]:
