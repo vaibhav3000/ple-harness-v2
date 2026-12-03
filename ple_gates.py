@@ -42,7 +42,7 @@ DRIFT_TOL = 0.005
 VERDICT = re.compile(r"\b(PASS|FAIL|OK|NG|COMPLIES|COMPLIANT|SATISFIED|NOT SATISFIED|EXCEEDS)\b", re.I)
 PLACEHOLDER = re.compile(r"\b(TBD|TBC|TODO|FIXME|XXX|lorem ipsum|placeholder|to be determined|to be confirmed)\b|\?\?\?",
                          re.I)
-NULL_CELL = re.compile(r"^\s*(None|null|NaN|nan|#N/A|undefined)\s*$")
+NULL_CELL = re.compile(r"^\s*(None|null|NaN|nan|#N/A|undefined|[-+]?(?:inf|Inf|INF|infinity|Infinity))\s*$")
 HEDGE = re.compile(
     r"\bif the (grader|checker|check|checks|reviewer|metric|intended|stricter)\b|\b(would|could|might|may) (still )?fail\b|"
     r"\b(check|gate|test) fails\b|\bnot sure\b|\bunsure\b|\bI (guessed|assumed|could not confirm|couldn't confirm)\b|"
@@ -620,7 +620,7 @@ def check_text(artifacts: list[Artifact], summary: str, report: Report) -> None:
             if PLACEHOLDER.search(text):
                 report.add("text", "placeholder", FAIL, f"{art.name} {loc}: {text.strip()[:120]}", f"{art.name} {loc}")
             elif art.ext in (".xlsx", ".xlsm", ".csv") and any(NULL_CELL.match(c) for c in cells):
-                report.add("text", "null_cell", FAIL, f"{art.name} {loc} holds a null/NaN cell", f"{art.name} {loc}")
+                report.add("text", "null_cell", FAIL, f"{art.name} {loc} holds a null, NaN or infinite cell", f"{art.name} {loc}")
             _add_hedge(report, text, f"{art.name} {loc}", deliverable=True)
     for line in (summary or "").splitlines():
         _add_hedge(report, line, "closing summary")

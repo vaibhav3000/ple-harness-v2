@@ -32,6 +32,7 @@ Context and cost
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import hashlib
 import io
@@ -419,6 +420,11 @@ class HarnessV2Config(v1.HarnessV1Config):
     guard_max_fires: int = 2
     ledger_calls_pending: int = 4  # ledger calls allowed while a required file is still pending
     survey_read_holds: int = 2  # survey plans refused while a file the instruction names is unread
+    # Images for a vision model (HARNESS_VISION=1): read_file on a PNG/JPEG/GIF/WebP attaches it to the next
+    # message. Off by default, so text-only runs and their requests are unchanged.
+    vision: bool = False
+    vision_max_images: int = 24  # per run
+    vision_max_bytes: int = 3_000_000  # per image
 
 
 def guard_threshold(config: HarnessV2Config) -> int:
@@ -731,6 +737,21 @@ def render_document(path: str, data: bytes) -> str | None:
         return None
 
 
+# Images for vision models (opt-in, HARNESS_VISION): image files read with read_file go to the model as image parts.
+IMAGE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF87a", "image/gif"),
+               (b"GIF89a", "image/gif"))
+IMAGE_MESSAGE = ("Images you opened with read_file: {paths}. Read dimensions, labels, tags and counts from them; state "
+                 "what you could not read rather than guessing.")
+IMAGE_DROPPED = " [images removed from the context to save space; read_file the file again to see it]"
+
+
+def image_mime(data: bytes) -> str | None:
+    """MIME type of a PNG, JPEG, GIF or WebP file from its first bytes; None for anything else."""
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return next((mime for magic, mime in IMAGE_MAGIC if data.startswith(magic)), None)
+
+
 # Zips: a clean packer the model can call through bash, also used at wrap-up, and a corrupt-zip cleaner.
 ZIP_TOOL = f"{v1.TOOLS_DIR}/ple_zip.py"
 PACK_DIRS = ("output", "outputs", "deliverables")
@@ -958,6 +979,8 @@ class HarnessV2(v1.HarnessV1):
         self.model_checklists = 0
         self.model_checklists_red = 0
         self.telemetry_logged = False
+        self.pending_images: list[tuple[str, str]] = []  # (path, data URL) for the next attachment message
+        self.images_sent = 0
         self.ledger_calls = 0
         self.ledger_paused = 0
         self.ledger_noops = 0
@@ -1359,6 +1382,36 @@ class HarnessV2(v1.HarnessV1):
             out += self._template_reminder()
         return out + restored
 
+    def _queue_image(self, path: str, data: bytes) -> str | None:
+        """With vision on, queue an image file for the next message; the tool result says so. None otherwise."""
+        mime = image_mime(data)
+        if not self.config.vision or mime is None:
+            return None
+        if len(data) > self.config.vision_max_bytes:
+            return (f"{path}: {mime} image, {len(data)} bytes, over the {self.config.vision_max_bytes}-byte limit for "
+                    "attachment. Make a smaller copy first (for example python3 with PIL: thumbnail to 1600 px), then "
+                    "read that file.")
+        if self.images_sent + len(self.pending_images) >= self.config.vision_max_images:
+            return f"{path}: not attached, the run's limit of {self.config.vision_max_images} images is reached."
+        self.pending_images.append((path, f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"))
+        return f"{path}: {mime} image, {len(data)} bytes, attached to the next message for you to look at."
+
+    def _attach(self, messages: list[dict[str, Any]]) -> None:
+        """Send queued images as one user message. Earlier image parts become a short note, so at most one
+        batch of images stays in the context."""
+        if not self.pending_images:
+            return
+        for i, m in enumerate(messages):
+            if m.get("role") == "user" and isinstance(m.get("content"), list):
+                note = [p for p in m["content"] if p.get("type") == "text"]
+                messages[i] = {**m, "content": " ".join(p["text"] for p in note) + IMAGE_DROPPED}
+        names = ", ".join(p for p, _ in self.pending_images)
+        parts: list[dict[str, Any]] = [{"type": "text", "text": IMAGE_MESSAGE.format(paths=names)}]
+        parts += [{"type": "image_url", "image_url": {"url": url}} for _, url in self.pending_images]
+        messages.append({"role": "user", "content": parts})
+        self.images_sent += len(self.pending_images)
+        self.pending_images.clear()
+
     def _guard_targets(self) -> list[str]:
         """Required files (zips aside) and the dedicated folders of required files (not the project root)."""
         roots = {self.contract.base_dir.rstrip("/"), self.workdir.rstrip("/")}
@@ -1478,6 +1531,9 @@ class HarnessV2(v1.HarnessV1):
         self._mark_opened(path=args["path"])
         offset = args.get("offset", 0)
         limit = min(args.get("max_chars", self.config.result_chars), self.config.result_chars)
+        image = self._queue_image(args["path"], data)  # before the dedup: a dropped image may be read again
+        if image is not None:
+            return image
         key = (hashlib.sha256(data).hexdigest(), offset, limit)
         if key in self.read_hashes:
             return (f"[unchanged: same bytes (sha256 {key[0][:12]}) and range as your earlier read of "
@@ -1873,6 +1929,8 @@ def config_from_env(env: dict[str, str] | None = None) -> HarnessV2Config:
         config.guard_calls = int(env["HARNESS_GUARD_CALLS"])
     if env.get("HARNESS_LEDGER_CALLS_PENDING"):
         config.ledger_calls_pending = int(env["HARNESS_LEDGER_CALLS_PENDING"])
+    if env.get("HARNESS_VISION"):
+        config.vision = env["HARNESS_VISION"].strip().lower() in ("1", "true", "yes", "on")
     return config
 
 

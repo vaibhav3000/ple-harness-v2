@@ -1118,9 +1118,14 @@ class HarnessV1(v0.Harness):
                 else:
                     result = await self._run_tool(call, tools)
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            self._attach(messages)
             if accepted is not None:
                 return accepted
             last_calls = reply.tool_calls
+
+    def _attach(self, messages: list[dict[str, Any]]) -> None:
+        """Hook after a turn's tool results: add any follow-up message (v1 adds none)."""
+        return None
 
     async def _finish(self, call: ToolCall, tools: tuple[str, ...]) -> tuple[str, str | None]:
         """Tool result for a finish call and the accepted summary (None while the gate refuses)."""
