@@ -742,6 +742,8 @@ IMAGE_MAGIC = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpe
                (b"GIF89a", "image/gif"))
 IMAGE_MESSAGE = ("Images you opened with read_file: {paths}. Read dimensions, labels, tags and counts from them; state "
                  "what you could not read rather than guessing.")
+PLAN_CARRY_CHARS = 6000  # survey plan kept through compaction
+SELF_CHECK_CARRY_CHARS = 1500
 IMAGE_DROPPED = " [images removed from the context to save space; read_file the file again to see it]"
 
 
@@ -979,6 +981,7 @@ class HarnessV2(v1.HarnessV1):
         self.model_checklists = 0
         self.model_checklists_red = 0
         self.telemetry_logged = False
+        self.survey_plan = ""  # restated by the compaction brief
         self.pending_images: list[tuple[str, str]] = []  # (path, data URL) for the next attachment message
         self.images_sent = 0
         self.ledger_calls = 0
@@ -1027,8 +1030,12 @@ class HarnessV2(v1.HarnessV1):
 
     # -- state brief and compaction ---------------------------------------------
 
-    def state_brief(self, last_step: str = "") -> str:
-        """Deterministic summary that stands in for a long history (phase boundary or compaction)."""
+    def state_brief(self, last_step: str = "", carry_plan: bool = False) -> str:
+        """Deterministic summary that stands in for a long history (phase boundary or compaction).
+
+        `carry_plan` (compaction): the survey plan, required files, templates and last self-check only lived in
+        the history being replaced, so they are restated; the phase-boundary brief sits next to the plan already.
+        """
         current = self.ledger.current()
         by_status: dict[str, int] = {}
         for row in current:
@@ -1044,6 +1051,15 @@ class HarnessV2(v1.HarnessV1):
         if self.last_gate is not None:
             lines.append(f"Last gate report: {'red' if self.last_gate.red else 'green'}")
             lines += [f"- {f.ticket()}" for f in self.last_gate.findings[:15]]
+        if carry_plan:
+            if self.contract.required_paths:
+                lines.append(f"Required deliverables: {', '.join(self.contract.required_paths)}.")
+            if self.templates:
+                lines.append(f"Template and input files: {', '.join(self.templates)}.")
+            if self.survey_plan:
+                lines += ["", f"Your survey and plan (from before compaction):\n{self.survey_plan[:PLAN_CARRY_CHARS]}"]
+            if self.last_self_check:
+                lines += ["", f"Last self-check:\n{self.last_self_check[:SELF_CHECK_CARRY_CHARS]}"]
         if last_step:
             lines += ["", last_step]
         return "\n".join(lines)
@@ -1072,7 +1088,7 @@ class HarnessV2(v1.HarnessV1):
     async def compact(self, messages: list[dict[str, Any]]) -> None:
         """Replace the history with [system, task + STATE_BRIEF (+ the pending user message)]."""
         pending = messages[-1].get("content") if messages[-1].get("role") == "user" and len(messages) > 2 else None
-        brief = self.state_brief(self._last_step(messages))
+        brief = self.state_brief(self._last_step(messages), carry_plan=True)
         self.compactions += 1
         self.read_hashes.clear()  # earlier reads are no longer in the context
         await self.write_brief(brief)
@@ -1888,6 +1904,7 @@ class HarnessV2(v1.HarnessV1):
         survey = [{"role": "system", "content": v1.SURVEY_PROMPT + "\n\n" + LEDGER_RULES + mcp_rules},
                   {"role": "user", "content": self._task_message(self.phase0_text())}]
         plan = await self._loop(survey, survey_tools, "survey", self.deadline.at(self.config.survey_share))
+        self.survey_plan = plan
         brief = self.state_brief()
         await self.write_brief(brief)
         self.read_hashes.clear()  # a new conversation has seen none of the survey's reads
