@@ -945,6 +945,7 @@ class HarnessV2(v1.HarnessV1):
         self.config: HarnessV2Config = config
         self.ledger = pc.Ledger()
         self.manifest: dict[str, Any] = {"files": [], "mcp": []}
+        self.swept = False  # the phase-0 sweep wrote a manifest
         self.obligations: list[dict[str, Any]] = []
         self.coverage_checked = False  # the share checkpoint has run its audit
         self.coverage_hold = False
@@ -1118,6 +1119,7 @@ class HarnessV2(v1.HarnessV1):
             if any(ln.startswith("PLE_SWEEP ") for ln in result.get("output", "").splitlines()):
                 manifest = await self.session.read_file(f"{STATE_DIR}/WORKSPACE_MANIFEST.json")
                 self.manifest = json.loads(manifest.decode("utf-8"))
+                self.swept = True
                 obligations = await self.session.read_file(f"{STATE_DIR}/obligations.json")
                 self.obligations = json.loads(obligations.decode("utf-8"))
             else:
@@ -1705,6 +1707,8 @@ class HarnessV2(v1.HarnessV1):
     async def run_gates(self, args: dict[str, Any]) -> pg.Report | None:
         """ple_gates.py in the container; None when it could not run (the gate then does not block)."""
         spec = {"ledger": self.ledger.current(), "summary": args.get("summary", ""), "templates": self.templates}
+        if self.swept:  # a failed sweep proves nothing about the workspace: the empty-ledger rule stays strict
+            spec["source_files"] = len(self.manifest.get("files", []))
         geometry = v1.resolve_path(args["geometry"], self.contract.base_dir) if args.get("geometry") else ""
         try:
             await self.session.write_file(SPEC_PATH, json.dumps(spec).encode("utf-8"))

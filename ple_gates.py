@@ -474,9 +474,16 @@ def _row_for(artifact: Artifact, locator: str, req_id: str) -> tuple[str, list[s
     return next(((loc, r) for loc, r in rows if any(req_id == c.strip() for c in r)), None)
 
 
-def check_register(ledger: list[dict[str, Any]], artifacts: list[Artifact], report: Report) -> None:
-    """Every constraint: complete ledger fields, a decided status, and a deliverable row with a verdict."""
-    if not ledger:
+def check_register(ledger: list[dict[str, Any]], artifacts: list[Artifact], report: Report,
+                   source_files: int | None = None) -> None:
+    """Every constraint: complete ledger fields, a decided status, and a deliverable row with a verdict.
+
+    An empty ledger fails closed, except when the workspace sweep found no source files (source_files == 0):
+    with no documents there is nothing to derive constraints from, so it only warns."""
+    if not ledger and source_files == 0:
+        report.add("register", "empty_ledger", WARN, "the constraint ledger has no rows; the workspace has no "
+                   "source files to take constraints from")
+    elif not ledger:
         report.add("register", "empty_ledger", FAIL, "the constraint ledger has no rows")
     for row in ledger:
         rid = str(row.get("id", "?"))
@@ -991,7 +998,8 @@ CHECKS = ("register", "units", "formulas", "content", "reconcile", "text", "geom
 
 def run(spec: dict[str, Any], artifacts: list[Artifact] | None = None, only: tuple[str, ...] = CHECKS) -> Report:
     """Run the checkers in `only`; spec keys: ledger, artifacts (paths), summary, geometry (path or dict),
-    drift_tol, templates (paths of the task's template tables, for the content check).
+    drift_tol, templates (paths of the task's template tables, for the content check), source_files (files the
+    workspace sweep found; 0 relaxes the empty-ledger rule, absent keeps it strict).
 
     `artifacts` may be passed in memory instead of the spec's paths.
     """
@@ -1001,7 +1009,7 @@ def run(spec: dict[str, Any], artifacts: list[Artifact] | None = None, only: tup
     if "register" in only:
         if not artifacts:
             report.add("register", "no_artifacts", FAIL, "no readable deliverable was found")
-        check_register(ledger, artifacts, report)
+        check_register(ledger, artifacts, report, spec.get("source_files"))
     if "units" in only:
         check_units(ledger, report)
     if "formulas" in only:
