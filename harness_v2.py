@@ -64,6 +64,7 @@ GATES_SRC = Path(str(pg.__file__)).read_text(encoding="utf-8")
 SWEEP_SRC = Path(str(ps.__file__)).read_text(encoding="utf-8")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 MAX_TICKETS = 25
+ONCE_CHECKS = ("form",)  # advisory: ticketed the first time a finding appears, never blocking after
 
 # ---------------------------------------------------------------------------
 # tools (plain JSON Schema: type, properties, required, enum, items, description)
@@ -953,6 +954,7 @@ class HarnessV2(v1.HarnessV1):
         self.last_gate: pg.Report | None = None
         self.gate_fps: list[str] = []
         self.thrash_tripped = False
+        self.once_ticketed: set[str] = set()
         self.read_hashes: dict[tuple[str, int, int], str] = {}
         self.compactions = 0
         self.mcp_servers: dict[str, dict[str, Any]] = {}  # name -> url, headers, next_id, tools
@@ -1723,6 +1725,10 @@ class HarnessV2(v1.HarnessV1):
             self.notes.append(f"deterministic gates could not run: {exc}")
             return None
 
+    @staticmethod
+    def _once_key(finding: pg.Finding) -> str:
+        return f"{finding.check}:{finding.code}:{finding.ref}"
+
     async def gate(self, args: dict[str, Any]) -> str | None:
         # v1's one-time risk pushback reads the summary; hand it only the caveats the gates would block on,
         # so assumptions and conventions stated in passing cost no round. The full summary is still graded.
@@ -1734,16 +1740,22 @@ class HarnessV2(v1.HarnessV1):
         if report is None:
             return None
         self.last_gate = report
-        if not report.red:
+        fails = [f for f in report.findings if f.severity == pg.FAIL]
+        blocking = [f for f in fails if f.check not in ONCE_CHECKS or self._once_key(f) not in self.once_ticketed]
+        if not blocking:
+            if fails:
+                self.notes.append(f"gate: {len(fails)} advisory finding(s) left open after their ticket")
             self.gate_fps.append("green")
             return None
-        self.gate_fps.append(report.fingerprint())
+        self.gate_fps.append(pg.Report(blocking).fingerprint())
         recent = self.gate_fps[-self.config.thrash_repeats:]
         if len(recent) == self.config.thrash_repeats and len(set(recent)) == 1:
             self.thrash_tripped = True
             self.notes.append(f"thrash breaker: {self.config.thrash_repeats} identical red gate reports in a row")
             return None
-        tickets = [f.ticket() for f in report.findings if f.severity == pg.FAIL]
+        # a once-only finding counts as ticketed only when it is shown, not when MAX_TICKETS cuts it
+        self.once_ticketed.update(self._once_key(f) for f in blocking[:MAX_TICKETS] if f.check in ONCE_CHECKS)
+        tickets = [f.ticket() for f in blocking]
         more = f"\n- ... and {len(tickets) - MAX_TICKETS} more" if len(tickets) > MAX_TICKETS else ""
         return ("Deterministic gates are red. Repair tickets:\n" + "\n".join(f"- {t}" for t in tickets[:MAX_TICKETS])
                 + more + "\nFix the deliverables or the ledger, then call finish again.")

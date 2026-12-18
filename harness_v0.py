@@ -319,6 +319,10 @@ class ToolCall:
     id: str
     name: str
     arguments: str  # raw JSON text as the model produced it
+    # Provider fields beyond the standard ones, sent back verbatim with the call in later requests: Gemini 3+
+    # puts the thought signature in `extra_content` and answers HTTP 400 when a replayed call lacks it.
+    extra: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
+    function_extra: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)
 
 
 def parse_tool_call(call: ToolCall, allowed: tuple[str, ...] = tuple(TOOLS)) -> dict[str, Any]:
@@ -475,6 +479,7 @@ class ModelReply:
     tool_calls: tuple[ToolCall, ...] = ()
     usage: Usage = field(default_factory=Usage)
     finish_reason: str = "stop"
+    extra: dict[str, Any] = field(default_factory=dict, compare=False, hash=False)  # message-level provider fields
 
 
 Sleep = Callable[[float], Awaitable[None]]
@@ -547,11 +552,37 @@ def trim_tool_results(request: dict[str, Any], keep: int = CUT_KEEP) -> dict[str
 def assistant_message(reply: ModelReply) -> dict[str, Any]:
     """History entry for a reply. Text-less tool-call turns keep null content (dropped when sent); a reply with
     neither text nor tool calls is stored as "" (OpenAI-compatible servers such as Ollama reject null there)."""
-    message: dict[str, Any] = {"role": "assistant", "content": reply.text or (None if reply.tool_calls else "")}
+    message: dict[str, Any] = {**reply.extra, "role": "assistant",
+                               "content": reply.text or (None if reply.tool_calls else "")}
     if reply.tool_calls:
-        message["tool_calls"] = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
-                                 for c in reply.tool_calls]
+        message["tool_calls"] = [
+            {**c.extra, "id": c.id, "type": "function",
+             "function": {**c.function_extra, "name": c.name, "arguments": c.arguments}}
+            for c in reply.tool_calls]
     return message
+
+
+# Standard fields of a chat message, a tool call and its function. Anything else a provider sends is kept and
+# replayed with the message (see ToolCall.extra).
+MESSAGE_FIELDS = frozenset({"role", "content", "tool_calls", "function_call", "refusal", "audio", "annotations",
+                            "reasoning_content", "reasoning"})
+CALL_FIELDS = frozenset({"index", "id", "type", "function"})
+FUNCTION_FIELDS = frozenset({"name", "arguments"})
+
+
+def extra_fields(part: Any, known: frozenset[str]) -> dict[str, Any]:
+    """Non-null fields of `part` outside `known`: dict keys, or the OpenAI SDK's undeclared `model_extra`."""
+    fields = part if isinstance(part, dict) else (getattr(part, "model_extra", None) or {})
+    return {k: v for k, v in fields.items() if k not in known and v is not None}
+
+
+def merged(old: Any, new: Any) -> Any:
+    """Merge one stream delta's extra value into the accumulated one: dicts by key, lists appended, else replaced."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        return {**old, **{k: merged(old.get(k), v) for k, v in new.items()}}
+    if isinstance(old, list) and isinstance(new, list):
+        return old + new
+    return new
 
 
 def context_chars(messages: list[dict[str, Any]]) -> int:
@@ -563,7 +594,8 @@ def reply_from_openai(response: Any) -> ModelReply:
     choice = response.choices[0]
     message = choice.message
     calls = tuple(
-        ToolCall(id=c.id, name=c.function.name, arguments=c.function.arguments or "")
+        ToolCall(id=c.id, name=c.function.name, arguments=c.function.arguments or "",
+                 extra=extra_fields(c, CALL_FIELDS), function_extra=extra_fields(c.function, FUNCTION_FIELDS))
         for c in (message.tool_calls or [])
     )
     usage = getattr(response, "usage", None)
@@ -577,6 +609,7 @@ def reply_from_openai(response: Any) -> ModelReply:
             cache_read_tokens=int(getattr(details, "cached_tokens", 0) or 0),
         ),
         finish_reason=choice.finish_reason or "",
+        extra=extra_fields(message, MESSAGE_FIELDS),
     )
 
 
@@ -598,6 +631,7 @@ class StreamedReply:
         self.calls: dict[int, dict[str, Any]] = {}
         self.finish_reason = ""
         self.usage = Usage()
+        self.extra: dict[str, Any] = {}  # message-level provider fields, replayed with the message
 
     def add(self, chunk: Any) -> None:
         usage = _field(chunk, "usage")
@@ -608,15 +642,20 @@ class StreamedReply:
         for choice in _field(chunk, "choices") or []:
             delta = _field(choice, "delta")
             if delta is not None:
+                self.extra = merged(self.extra, extra_fields(delta, MESSAGE_FIELDS))
                 if _field(delta, "content"):
                     self.text.append(_field(delta, "content"))
                 for part in _field(delta, "tool_calls") or []:
                     index = int(_field(part, "index") or 0)
-                    call = self.calls.setdefault(index, {"id": "", "name": "", "arguments": []})
+                    call = self.calls.setdefault(
+                        index, {"id": "", "name": "", "arguments": [], "extra": {}, "function_extra": {}})
+                    call["extra"] = merged(call["extra"], extra_fields(part, CALL_FIELDS))
                     call["id"] = _field(part, "id") or call["id"]
                     function = _field(part, "function")
                     if function is not None:
                         call["name"] = _field(function, "name") or call["name"]
+                        call["function_extra"] = merged(call["function_extra"],
+                                                        extra_fields(function, FUNCTION_FIELDS))
                         if _field(function, "arguments"):
                             call["arguments"].append(_field(function, "arguments"))
             if _field(choice, "finish_reason"):
@@ -624,9 +663,11 @@ class StreamedReply:
 
     def reply(self) -> ModelReply:
         """The accumulated reply; finish_reason stays "" when the stream was cut (call_with_retries retries)."""
-        calls = tuple(ToolCall(c["id"] or f"call_{i}", c["name"], "".join(c["arguments"]))
+        calls = tuple(ToolCall(c["id"] or f"call_{i}", c["name"], "".join(c["arguments"]),
+                               extra=c["extra"], function_extra=c["function_extra"])
                       for i, c in sorted(self.calls.items()) if c["name"])
-        return ModelReply(text="".join(self.text), tool_calls=calls, usage=self.usage, finish_reason=self.finish_reason)
+        return ModelReply(text="".join(self.text), tool_calls=calls, usage=self.usage, finish_reason=self.finish_reason,
+                          extra=self.extra)
 
 
 def _field(obj: Any, name: str) -> Any:

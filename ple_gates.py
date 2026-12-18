@@ -849,7 +849,144 @@ def check_geometry(geometry: dict[str, Any], report: Report) -> None:
                 report.add("geometry", "entry_unreached", FAIL, f"service {service} never reaches its entry {entry}", service)
 
 
-CHECKS = ("register", "units", "formulas", "content", "reconcile", "text", "geometry")
+# ---------------------------------------------------------------------------
+# register form: a requirements register row is read as one document, one clause and one value
+# ---------------------------------------------------------------------------
+
+FORM_DOC_HEADS = ("document", "source")
+FORM_CLAUSE_HEADS = ("clause", "section")
+FORM_VALUE_HEADS = ("value", "limit")
+FORM_HEADER_ROWS = 5
+FORM_EXAMPLES = 3
+FORM_ROW_BUDGET = 150  # splitting must not grow a register without bound: a reader may stop at its first rows
+FORM_SPLITS = ("multi_document", "multi_clause", "multi_quantity")
+FORM_MAX_NUMBERS = 8
+DOC_SPLIT = re.compile(r"\s+/\s+|\s*;\s*|\s+\+\s+|\s+and\s+")
+SECTION_IN_DOC = re.compile(r"\s*,?\s*\b(?:Section|Sections|Sec\.|Clause|Para\.?|\u00a7)\s*([\w.\-()]+(?:\s*\([^)]*\))?)\s*$",
+                            re.I)
+STANDARD = re.compile(
+    r"\b(?:ASCE(?:/SEI)?|ACI|AISC|AISI|SDI|NFPA|NEC|IEEE|UL|IBC|IEC|ASHRAE|ANSI|ASTM|AWS|ICC|TIA|NEMA|ANSI/TIA)"
+    r"(?:[ /-]*[A-Z]{2,})?[ /-]*\d[\w.\-]*", re.I)
+STANDARD_BODY = re.compile(r"^[A-Za-z]+")
+CLAUSE_SPLIT = re.compile(r"\s*;\s*|\s*,\s*")
+FEET_INCHES = re.compile(r"(\d+)\s*(?:'|ft)\s*-?\s*(\d+(?:\.\d+)?)\s*(?:\"|in\b)")
+ROW_ADDRESS = re.compile(r"^\s*(?:[A-Za-z][\w ]*?\s*[!,]?\s+)?row\s+\d+\s*$", re.I)
+CELL_NUMBER = re.compile(r"(?<![A-Za-z0-9.])[-+]?\d*\.?\d+")
+IDENTIFIER_DASH = re.compile(r"(?<=[A-Za-z])-(?=\d)")
+DATE_OR_YEAR = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b(?:19|20)\d{2}\b")
+FORM_ADVICE = {
+    "multi_document": "cite one document per row: split the row per document and move a section named in the "
+                      "document cell into that row's clause",
+    "standard_designation": "a clause of a published standard carries the standard's designation and edition",
+    "multi_clause": "cite one clause per row: split the row, and pair each value with its own clause, not every "
+                    "clause with every value",
+    "multi_quantity": "file one row per quantity, each with its own clause, never every clause with every value; "
+                      "similar numbers sharing a cell read as contradictions",
+    "feet_inches": "write lengths as decimal numbers with units, not feet-inches",
+    "address_only": "a clause that cites a spreadsheet row by address also names the row's label text, as printed "
+                    "in that sheet",
+}
+
+
+def _form_columns(grid: Grid) -> tuple[int, dict[str, int]] | None:
+    """(header row, {doc, clause, value: column}) of a register table, or None."""
+    for r in range(1, FORM_HEADER_ROWS + 1):
+        cols: dict[str, int] = {}
+        for (row, c), cell in sorted(grid.items(), key=lambda kv: kv[0][1]):
+            if row != r:
+                continue
+            text = cell.strip().lower()
+            if "doc" not in cols and any(h in text for h in FORM_DOC_HEADS):
+                cols["doc"] = c
+            elif "clause" not in cols and any(h in text for h in FORM_CLAUSE_HEADS):
+                cols["clause"] = c
+            elif "value" not in cols and any(text == h or text.startswith(h) for h in FORM_VALUE_HEADS):
+                cols["value"] = c
+        if len(cols) == 3:
+            return r, cols
+    return None
+
+
+def _documents(doc: str) -> list[str]:
+    parts = [p.strip() for p in DOC_SPLIT.split(doc) if p and p.strip()]
+    return parts if len(parts) > 1 and all(re.search(r"\d", p) and len(p) >= 3 for p in parts) else [doc]
+
+
+def _cell_numbers(value: str) -> list[float]:
+    """Numbers as a register grader reads them: identifiers (SBF-16), dates and years are not quantities."""
+    text = DATE_OR_YEAR.sub(" ", IDENTIFIER_DASH.sub("", value.replace(",", "")))
+    out = []
+    for m in CELL_NUMBER.finditer(text):
+        try:
+            out.append(float(m.group(0)))
+        except ValueError:
+            continue
+    return out
+
+
+def _crowded(value: str) -> bool:
+    """More than FORM_MAX_NUMBERS numbers, or two different numbers within a factor of 2 of each other."""
+    nums = _cell_numbers(value)
+    if len(nums) > FORM_MAX_NUMBERS:
+        return True
+    sizes = sorted({abs(n) for n in nums if n})
+    return any(b <= 2 * a for a, b in zip(sizes, sizes[1:]))
+
+
+def _form_issues(doc: str, clause: str, value: str) -> dict[str, str]:
+    """{code: example fix} for one register row."""
+    issues: dict[str, str] = {}
+    if len(_documents(doc)) > 1:
+        issues["multi_document"] = f"{doc!r}"
+    std = STANDARD.search(doc)
+    body = STANDARD_BODY.match(std.group(0).strip()) if std else None
+    if std and clause.strip() and body and body.group(0).lower() not in clause.lower():
+        issues["standard_designation"] = f"write {std.group(0).strip() + ' ' + clause.strip()!r}"
+    if len([p for p in CLAUSE_SPLIT.split(clause) if p.strip()]) > 1:
+        issues["multi_clause"] = f"{clause!r}"
+    if _crowded(value):
+        issues["multi_quantity"] = f"{value[:80]!r}"
+    m = FEET_INCHES.search(value)
+    if m:
+        issues["feet_inches"] = f"write {int(m.group(1)) + float(m.group(2)) / 12:g} ft for {m.group(0)!r}"
+    if ROW_ADDRESS.match(clause):
+        issues["address_only"] = f"{clause!r}"
+    return issues
+
+
+def check_form(artifacts: list[Artifact], report: Report) -> None:
+    """Register rows a reader can match: one document, one clause and one quantity per row, standards cited with
+    designation and edition, decimal lengths, row addresses with their labels. One finding per sheet and rule."""
+    for art in artifacts:
+        if art.ext not in TABLE_EXT:
+            continue
+        try:
+            sheets = table_grids(art)
+        except (zipfile.BadZipFile, KeyError, ValueError):
+            continue  # the content check reports unreadable tables
+        for sheet, grid in sheets.items():
+            found = _form_columns(grid)
+            if found is None:
+                continue
+            header, cols = found
+            hits: dict[str, list[tuple[int, str]]] = {}
+            for r in sorted({row for row, _c in grid if row > header}):
+                doc, clause, value = (grid.get((r, cols[k]), "") for k in ("doc", "clause", "value"))
+                for code, example in _form_issues(doc, clause, value).items():
+                    hits.setdefault(code, []).append((r, example))
+            where = _sheet_label(art, sheet)
+            n_rows = len({row for row, _c in grid if row > header})
+            budget = (f". Keep the register within {FORM_ROW_BUDGET} rows (it has {n_rows}): split only where the "
+                      "parts are separate requirements")
+            for code, rows in hits.items():
+                n = len(rows)
+                listed = ", ".join(str(r) for r, _e in rows[:FORM_EXAMPLES]) + (", ..." if n > FORM_EXAMPLES else "")
+                count = f"{n} row{'s' if n > 1 else ''} (row{'s' if n > 1 else ''} {listed})"
+                advice = FORM_ADVICE[code] + (budget if code in FORM_SPLITS else "")
+                report.add("form", code, FAIL, f"{where}: {count}: {advice}; e.g. row {rows[0][0]}: {rows[0][1]}", where)
+
+
+CHECKS = ("register", "units", "formulas", "content", "reconcile", "text", "geometry", "form")
 
 
 def run(spec: dict[str, Any], artifacts: list[Artifact] | None = None, only: tuple[str, ...] = CHECKS) -> Report:
@@ -875,6 +1012,8 @@ def run(spec: dict[str, Any], artifacts: list[Artifact] | None = None, only: tup
         check_reconcile(artifacts, spec.get("summary", ""), report, float(spec.get("drift_tol", DRIFT_TOL)))
     if "text" in only:
         check_text(artifacts, spec.get("summary", ""), report)
+    if "form" in only:
+        check_form(artifacts, report)
     if "geometry" not in only:
         return report
     geometry = spec.get("geometry")
