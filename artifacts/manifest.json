@@ -1,41 +1,41 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-11-29T14:16:34Z",
+  "created": "2026-11-30T00:25:03Z",
   "harness": {
     "name": "ple-harness-v2-colab",
     "model_api": "openai-compatible/ple-model",
-    "tree": "693cdb0fd1470fe9872707f9d55414543eb9e987674dba751d682c4bb86a89a8",
+    "tree": "05b53e7fee8d8bbac8336f342a6cb9b7a8f1d878fa6b4df66d21959609ac16f1",
     "files": {
       ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
-      "HARNESS_MANIFEST.json": "100644 f024b48a73b4b80195f13e39eade1621b8515eca",
+      "HARNESS_MANIFEST.json": "100644 edd95fa16d55402e9a08053e07d5c74a430fcaa9",
       "README.md": "100644 16c622341f5fc78a465dc8027803355fee4c27fd",
-      "harness_v0.py": "100644 19820275ddf62e6055c881ebf3112bdd4ce52d58",
-      "harness_v1.py": "100644 c6c395b6efe6789dc20130e249988d7c5689f18e",
-      "harness_v2.py": "100644 f29755b6c2c83cc7cc3389dff03973267d8773d3",
-      "ple_constraints.py": "100644 ec118846d59dbf4ec181bbf567ba48ce37e6651b",
-      "ple_gates.py": "100644 deabbebbfaa170c3897c931d99c8be5d0d61dd41",
-      "ple_sweep.py": "100644 065169ac9c9fdae2eda4ae7d87390347d411c57c",
+      "harness_v0.py": "100755 06276f50eab67625bbd1dfccb38645cafef9d32d",
+      "harness_v1.py": "100755 c6c395b6efe6789dc20130e249988d7c5689f18e",
+      "harness_v2.py": "100755 456b9f19cfad7713bb4114341139a3990fd734eb",
+      "ple_constraints.py": "100755 ec118846d59dbf4ec181bbf567ba48ce37e6651b",
+      "ple_gates.py": "100755 5f79e6f84751173ad8e8bd8701bf71a412ec0592",
+      "ple_sweep.py": "100755 f180986d067f701b23fa9cda659ad2e4fb260810",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
-      "serve.py": "100644 a5fccd37ba47da98d2ce5f6ce2fd0504f150ae11",
+      "serve.py": "100755 a5fccd37ba47da98d2ce5f6ce2fd0504f150ae11",
       "submission.yaml": "100644 a03f62466fcd526f1d143480f5dd55086be5a65d",
       "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
     },
-    "commit": "843ae186c0d911b0fcaa5e3e4ad6e97c2a89c8a5",
+    "commit": "abe1b3c0b9cfd8bf77716b739fcd3363bea7a4ab",
     "dirty": false
   },
   "tasks": {
     "wind-diaphragm-shear": {
-      "run": "ple-harness-v2-colab-20261129-125752",
-      "trial": "wind-diaphragm-shear__eHB3S2B",
+      "run": "ple-harness-v2-colab-20261129-224829",
+      "trial": "wind-diaphragm-shear__j6GGepG",
       "ended": "ok",
       "reward": 0.0,
-      "tree": "693cdb0fd1470fe9872707f9d55414543eb9e987674dba751d682c4bb86a89a8",
+      "tree": "05b53e7fee8d8bbac8336f342a6cb9b7a8f1d878fa6b4df66d21959609ac16f1",
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
-        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "3ce96e81cb5eb717e44ecb79cc4a39bd952b68cc"
+        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "156a89cc80d4c24806c90426a84a2f035f8bf318"
       },
-      "final_message": "bd690ca96721f5e5aab045f16a14feac697d77b6",
+      "final_message": "702bb996d2bff261a8a3713f715e4f3c1fef2a36",
       "deleted": [],
       "skipped": []
     }
